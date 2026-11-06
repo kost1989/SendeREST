@@ -23,7 +23,7 @@ variables:
 # ---------------------------------------------------------------------------
 test:linux:
   stage: test
-  tags: [linux]
+  tags: [senderest]
   image: rust:1.99
   cache:
     key: cargo-linux
@@ -42,7 +42,7 @@ test:linux:
 # ---------------------------------------------------------------------------
 build:linux:
   stage: build
-  tags: [linux]
+  tags: [senderest]
   image: rust:1.99
   cache:
     key: cargo-linux
@@ -61,7 +61,7 @@ build:linux:
 
 package:deb:
   stage: package
-  tags: [linux]
+  tags: [senderest]
   image: rust:1.99
   needs: [build:linux]
   dependencies: [build:linux]
@@ -110,7 +110,7 @@ package:deb:
 # ---------------------------------------------------------------------------
 build:windows:
   stage: build
-  tags: [linux]
+  tags: [senderest]
   image: rust:1.99
   cache:
     key: cargo-windows

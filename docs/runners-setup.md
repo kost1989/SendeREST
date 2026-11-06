@@ -21,7 +21,8 @@
 
 1. Выберите **New project runner**.
 2. Отметьте ОС: **Linux** (и, при наличии машины, **macOS**).
-3. Заполните теги: `linux` (или `macos`) — они должны совпадать с тегами джоб.
+3. Заполните теги: `senderest` (для Linux-раннера) — они должны
+   совпадать с тегами джоб в `.gitlab-ci.yml`.
 4. Нажмите **Create runner** — GitLab покажет команду регистрации с токеном
    вида `glrt-XXXXXXXXXXXXXXXXXXXX`.
 
@@ -59,7 +60,7 @@ docker run --rm -it -v gitlab-runner-config:/etc/gitlab-runner \
   --description "linux-docker-runner"
 ```
 
-Затем в **Settings → CI/CD → Runners** убедитесь, что у раннера включён тег `linux`
+Затем в **Settings → CI/CD → Runners** убедитесь, что у раннера включён тег `senderest`
 (теги задаются на сервере при создании раннера; `--tag-list` при регистрации
 с auth-токеном `glrt-...` запрещён — GitLab вернёт ошибку
 `Runner configuration ... is reserved`).
