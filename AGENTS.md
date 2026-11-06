@@ -247,6 +247,22 @@
   libxcursor1, libxrandr2, libxi6, libegl1, libgl1, libxrender1, libx11-xcb1),
   wl-clipboard/xclip в Suggests (для буфера обмена), Vulkan-ICD в Suggests.
 
+### Сессия 10.1 — дубль поля Suggests в .deb control (2026-11-07)
+
+- **CI упал на `package:deb`**: `dpkg-deb: error: parsing file 'pkg/DEBIAN/control'
+  near line 8 package 'sendrest': duplicate value for 'Suggests' field`.
+  Причина: в прошлой правке новая строка `Suggests: ... vulkan-icd | mesa-vulkan-drivers`
+  была добавлена, а старая `Suggests: wl-clipboard | xclip | xsel` не удалена —
+  в control оказалось два поля Suggests, dpkg-deb это запрещает.
+- Исправление: оставлена одна строка
+  `Suggests: wl-clipboard | xclip | xsel, mesa-vulkan-drivers`
+  (заодно убран несуществующий пакет `vulkan-icd` — в Debian пакет называется
+  `mesa-vulkan-drivers`).
+- Проверено локально в rust:1.99: пакет собирается, `dpkg-deb --info` показывает
+  ровно один Depends и один Suggests. Также из лога CI видно: серверный раннер
+  `server-docker` работает (i3-10105), артефакты между джобами передаются
+  (Downloading artifacts... ok — 413 починен).
+
 ## Известные особенности
 
 - В egui 0.31 нет `egui::TabArea` — вкладки сделаны через `selectable_label`.
@@ -273,6 +289,9 @@
   грузятся через dlopen в рантайме. Depends в .deb = этот dlopen-список
   (см. .gitlab-ci.yml, package:deb). Не возвращать libwebkit2gtk/libgtk-3 —
   они не используются.
+- В deb-control каждое поле указывается ОДИН раз; dpkg-deb падает с
+  «duplicate value for ... field» при дублировании. Пакет `vulkan-icd` в Debian
+  не существует — реальное имя `mesa-vulkan-drivers`.
 - В CI Windows собирается кросс-компиляцией на Linux-раннере (mingw-w64),
   отдельный Windows-раннер не нужен; macOS-джоба опциональна (allow_failure).
 - Минимальный rustc для сборки — 1.88 (требуют image/wayland-protocols);
