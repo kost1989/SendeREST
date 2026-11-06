@@ -79,10 +79,13 @@ package:deb:
       Section: devel
       Priority: optional
       Architecture: amd64
-      Depends: libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-22, libgtk-3-0
+      Depends: libc6 (>= 2.28), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libxcb1, libx11-6, libxcursor1, libxrandr2, libxi6, libegl1, libgl1, libxrender1, libx11-xcb1
+      Suggests: wl-clipboard | xclip | xsel, vulkan-icd | mesa-vulkan-drivers
+      Suggests: wl-clipboard | xclip | xsel
       Maintainer: SendeREST <sendrest@example.com>
       Description: Cross-platform API client (Postman alternative)
        API client with curl import, GUI built with egui.
+       Renders natively via Vulkan/OpenGL (no WebKit/GTK required).
       EOF
     # Desktop-файл для меню приложений
     - |
