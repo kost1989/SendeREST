@@ -1,0 +1,6 @@
+/target
+/target-windows
+/.cargo
+/artifacts
+/pkg
+/.idea/

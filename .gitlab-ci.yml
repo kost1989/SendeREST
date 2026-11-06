@@ -1,0 +1,179 @@
+# SendeREST — GitLab CI
+#
+# Требуемые раннеры (см. docs/runners-setup.md):
+#   - linux  : docker executor, образ rust (для сборки .deb и кросс-сборки Windows)
+#   - windows: shell или docker executor (нативная сборка .exe)
+#   - macos  : shell executor (нативная сборка .app/.dmg) — опционально
+#
+# Джобы с тегом macos помечены allow_failure: true — пайплайн зелёный,
+# даже если macOS-раннера ещё нет.
+
+stages:
+  - test
+  - build
+  - package
+
+variables:
+  CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+  # Общие флаги ускорения
+  CARGO_INCREMENTAL: "0"
+
+# ---------------------------------------------------------------------------
+# Тесты (Linux)
+# ---------------------------------------------------------------------------
+test:linux:
+  stage: test
+  tags: [linux]
+  image: rust:1.99
+  cache:
+    key: cargo-linux
+    paths:
+      - .cargo/
+      - target/
+  script:
+    - cargo --version
+    - cargo test --release
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+# ---------------------------------------------------------------------------
+# Linux: релизный бинарник + пакет .deb (Debian/Ubuntu)
+# ---------------------------------------------------------------------------
+build:linux:
+  stage: build
+  tags: [linux]
+  image: rust:1.99
+  cache:
+    key: cargo-linux
+    paths:
+      - .cargo/
+      - target/
+  script:
+    - cargo build --release
+    - mkdir -p artifacts/linux
+    - cp target/release/SendeREST artifacts/linux/SendeREST-linux-x86_64
+  artifacts:
+    name: "sendrest-linux-x86_64-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - artifacts/linux/
+    expire_in: 1 week
+
+package:deb:
+  stage: package
+  tags: [linux]
+  image: rust:1.99
+  needs: [build:linux]
+  dependencies: [build:linux]
+  script:
+    - apt-get update -qq && apt-get install -y -qq dpkg-dev >/dev/null
+    # Собираем структуру пакета
+    - |
+      mkdir -p pkg/DEBIAN pkg/usr/bin pkg/usr/share/applications pkg/usr/share/icons/hicolor/256x256/apps
+      cp artifacts/linux/SendeREST-linux-x86_64 pkg/usr/bin/sendrest
+      chmod 755 pkg/usr/bin/sendrest
+    - |
+      cat > pkg/DEBIAN/control <<EOF
+      Package: sendrest
+      Version: ${PACKAGE_VERSION:-0.1.0}
+      Section: devel
+      Priority: optional
+      Architecture: amd64
+      Depends: libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-22, libgtk-3-0
+      Maintainer: SendeREST <sendrest@example.com>
+      Description: Cross-platform API client (Postman alternative)
+       API client with curl import, GUI built with egui.
+      EOF
+    # Desktop-файл для меню приложений
+    - |
+      cat > pkg/usr/share/applications/sendrest.desktop <<EOF
+      [Desktop Entry]
+      Type=Application
+      Name=SendeREST
+      Comment=API Client
+      Exec=sendrest
+      Icon=sendrest
+      Terminal=false
+      Categories=Development;Network;
+      EOF
+    - dpkg-deb --build --root-owner-group pkg sendrest-linux-amd64.deb
+    - mkdir -p artifacts/deb && mv sendrest-linux-amd64.deb artifacts/deb/
+  artifacts:
+    name: "sendrest-deb-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - artifacts/deb/
+    expire_in: 1 week
+
+# ---------------------------------------------------------------------------
+# Windows 10/11: кросс-сборка x86_64-pc-windows-gnu через mingw-w64
+# (работает на обычном docker Linux-раннере, Windows-раннер не обязателен)
+# ---------------------------------------------------------------------------
+build:windows:
+  stage: build
+  tags: [linux]
+  image: rust:1.99
+  cache:
+    key: cargo-windows
+    paths:
+      - .cargo/
+      - target-windows/
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq mingw-w64 >/dev/null
+    - rustup target add x86_64-pc-windows-gnu
+    # Активируем кэш в отдельной папке, чтобы не смешивать с Linux-таргетом
+    - export CARGO_TARGET_DIR="$CI_PROJECT_DIR/target-windows"
+  script:
+    - cargo build --release --target x86_64-pc-windows-gnu
+    - mkdir -p artifacts/windows
+    - cp target-windows/x86_64-pc-windows-gnu/release/SendeREST.exe artifacts/windows/SendeREST-windows-x86_64.exe
+  artifacts:
+    name: "sendrest-windows-x86_64-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - artifacts/windows/
+    expire_in: 1 week
+
+# ---------------------------------------------------------------------------
+# macOS: нативная сборка на macOS-раннере (shell executor).
+# allow_failure: true — пайплайн зелёный, пока macOS-раннера нет.
+# ---------------------------------------------------------------------------
+build:macos:
+  stage: build
+  tags: [macos]
+  allow_failure: true
+  cache:
+    key: cargo-macos
+    paths:
+      - .cargo/
+      - target/
+  script:
+    - cargo build --release
+    # Собираем .app bundle
+    - |
+      APP="artifacts/macos/SendeREST.app/Contents/MacOS"
+      mkdir -p "$APP" artifacts/macos/SendeREST.app/Contents/Resources
+      cp target/release/SendeREST "$APP/SendeREST"
+      chmod +x "$APP/SendeREST"
+    - |
+      cat > artifacts/macos/SendeREST.app/Contents/Info.plist <<EOF
+      <?xml version="1.0" encoding="UTF-8"?>
+      <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+      <plist version="1.0">
+      <dict>
+        <key>CFBundleName</key><string>SendeREST</string>
+        <key>CFBundleIdentifier</key><string>com.sendrest.app</string>
+        <key>CFBundleVersion</key><string>${PACKAGE_VERSION:-0.1.0}</string>
+        <key>CFBundleShortVersionString</key><string>${PACKAGE_VERSION:-0.1.0}</string>
+        <key>CFBundleExecutable</key><string>SendeREST</string>
+        <key>CFBundlePackageType</key><string>APPL</string>
+        <key>LSMinimumSystemVersion</key><string>10.13</string>
+      </dict>
+      </plist>
+      EOF
+    - mkdir -p artifacts/dmg
+    - hdiutil create -volname SendeREST -srcfolder artifacts/macos/SendeREST.app -ov -format UDZO artifacts/dmg/SendeREST-macos.dmg
+  artifacts:
+    name: "sendrest-macos-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - artifacts/
+    expire_in: 1 week

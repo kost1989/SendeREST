@@ -1,0 +1,31 @@
+[package]
+name = "SendeREST"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Графический интерфейс
+egui = "0.31"
+eframe = "0.31"
+
+# Асинхронный рантайм и HTTP-клиент (rustls — чтобы не зависеть от OpenSSL при кросс-сборке)
+tokio = { version = "1.0", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# Для работы с JSON
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Декодирование ответов в кодировках, отличных от UTF-8
+encoding_rs = "0.8"
+
+# Работа с буфером обмена (импорт curl); wayland-data-control — для сессий Wayland
+arboard = { version = "3", features = ["wayland-data-control"] }
+
+[profile.release]
+# Оптимизация размера для дистрибутивов
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
