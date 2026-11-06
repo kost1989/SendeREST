@@ -230,6 +230,23 @@
   кросс-сборка Windows exe с wgpu — 6.4 МБ.
 - Коммит «Рендеринг: wgpu...» — после push в CI пересобрать артефакты (Retry).
 
+### Сессия 10 — фикс зависимостей .deb (2026-11-07)
+
+- **Пользовательская ошибка при установке .deb**: «синтаксическая ошибка рядом с
+  неожиданным маркером newline, строка 1: '!<arch>'» — бинарный .deb запускали
+  как скрипт (`./file.deb`), а не ставили через `apt install ./file.deb` или
+  `dpkg -i`. `!<arch>` — это сигнатура ar-архива, с которой начинается deb.
+- **Реальный баг в пакете**: в Depends были указаны libwebkit2gtk/libgtk-3,
+  которые SendeREST не использует (egui рисует напрямую). На системах без webkit
+  пакет не устанавливался бы. Проверка `readelf -d` показала: бинарник статически
+  линкует только libc/libm/libgcc; все X11/Wayland/OpenGL библиотеки
+  (libX11, libxkbcommon, libwayland-client, libEGL, libGL, libxcb и др.)
+  подгружаются в рантайме через dlopen (strings подтверждает).
+- **Исправлено**: Depends теперь список реальных рантайм-зависимостей
+  (libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libxcb1, libx11-6,
+  libxcursor1, libxrandr2, libxi6, libegl1, libgl1, libxrender1, libx11-xcb1),
+  wl-clipboard/xclip в Suggests (для буфера обмена), Vulkan-ICD в Suggests.
+
 ## Известные особенности
 
 - В egui 0.31 нет `egui::TabArea` — вкладки сделаны через `selectable_label`.
@@ -252,6 +269,10 @@
 - Рендеринг: wgpu с `Backends::PRIMARY` (Vulkan/Metal/DX12). НЕ возвращаться
   на glow/OpenGL — на многих Windows 10 нет OpenGL 2.0+ (см. сессию 9).
   Типы wgpu брать из `eframe::egui_wgpu::wgpu`, не добавляя отдельные крейты.
+- Linux-бинарник линкуется только libc/libm/libgcc; все X11/Wayland/GL-библиотеки
+  грузятся через dlopen в рантайме. Depends в .deb = этот dlopen-список
+  (см. .gitlab-ci.yml, package:deb). Не возвращать libwebkit2gtk/libgtk-3 —
+  они не используются.
 - В CI Windows собирается кросс-компиляцией на Linux-раннере (mingw-w64),
   отдельный Windows-раннер не нужен; macOS-джоба опциональна (allow_failure).
 - Минимальный rustc для сборки — 1.88 (требуют image/wayland-protocols);
