@@ -212,6 +212,24 @@
   **413 Request Entity Too Large** (лимит nginx client_max_body_size — чинится
   на реверс-прокси и в gitlab.rb), MSRV rustc 1.88.
 
+### Сессия 9 — фикс ошибки OpenGL на Windows (2026-11-06)
+
+- **Баг на Windows 10**: `OpenGL(PainterError("egui_glow requires opengl 2.0+."))`
+  при запуске. Причина: eframe по умолчанию использует рендерер glow (OpenGL),
+  а на многих Windows 10 (старые драйверы Intel, RDP-сессии, виртуалки)
+  доступен только OpenGL 1.1 без нормального ICD-драйвера.
+- **Исправление**: перевод рендеринга на wgpu (Vulkan/DX12/Metal):
+  - `Cargo.toml`: у eframe включена фича `wgpu`;
+  - `src/main.rs`: `renderer: Renderer::Wgpu` + `WgpuConfiguration` с
+    `backends: wgpu::Backends::PRIMARY` (Vulkan + Metal + DX12; GL исключён —
+    тот же старый OpenGL, что ломал glow). На Windows 10 берётся DX12
+    (есть всегда), на Linux — Vulkan, на macOS — Metal.
+  - Доступ к типам: `eframe::egui_wgpu` (реэкспорт), `egui_wgpu::wgpu` —
+    отдельные крейты в Cargo.toml подключать не нужно.
+- **Проверено**: GUI запускается на Wayland/AMD (wgpu + Vulkan); 22 теста;
+  кросс-сборка Windows exe с wgpu — 6.4 МБ.
+- Коммит «Рендеринг: wgpu...» — после push в CI пересобрать артефакты (Retry).
+
 ## Известные особенности
 
 - В egui 0.31 нет `egui::TabArea` — вкладки сделаны через `selectable_label`.
@@ -231,6 +249,9 @@
   в компоновке «запрос + ответ» использовать `max_height(...)`.
 - Сборки: TLS через rustls (не OpenSSL) — требование кросс-компиляции Windows;
   не менять `default-features = false` у reqwest.
+- Рендеринг: wgpu с `Backends::PRIMARY` (Vulkan/Metal/DX12). НЕ возвращаться
+  на glow/OpenGL — на многих Windows 10 нет OpenGL 2.0+ (см. сессию 9).
+  Типы wgpu брать из `eframe::egui_wgpu::wgpu`, не добавляя отдельные крейты.
 - В CI Windows собирается кросс-компиляцией на Linux-раннере (mingw-w64),
   отдельный Windows-раннер не нужен; macOS-джоба опциональна (allow_failure).
 - Минимальный rustc для сборки — 1.88 (требуют image/wayland-protocols);
