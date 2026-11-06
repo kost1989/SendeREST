@@ -1,17 +1,26 @@
 # Настройка GitLab-раннеров для SendeREST
 
-В этом документе — пошаговая настройка раннеров для CI-пайплайна проекта.
-Пайплайн (`.gitlab-ci.yml`) рассчитан на такую конфигурацию:
+В этом документе — пошаговая настройка раннеров для CI-пайплайна проекта
+и реальные проблемы, с которыми мы столкнулись при настройке.
+
+**Текущая конфигурация (актуально на 2026-11):**
+
+| Раннер | Машина | Тег | Статус |
+|---|---|---|---|
+| `linux-docker` | локальный ПК (AMD Ryzen 7 5700X, CachyOS) | `senderest` | работает |
+| `server-docker` | сервер server-kost.ru (Intel i3-10105, Debian) | `senderest` | работает |
+
+Оба раннера — Docker executor с образом `rust:1.99`. Пайплайн берёт любой
+свободный раннер с тегом `senderest`.
 
 | Джоба | Раннер | Обязателен? |
 |---|---|---|
-| `test:linux`, `build:linux`, `package:deb` | Linux + Docker | Да |
-| `build:windows` | Linux + Docker (кросс-сборка mingw) | Да |
-| `build:macos` | macOS (shell) | Нет — `allow_failure: true` |
+| `test:linux`, `build:linux`, `package:deb` | Docker + Linux, тег `senderest` | Да |
+| `build:windows` | Docker + Linux (кросс-сборка mingw) | Да |
+| ~~`build:macos`~~ | macOS (shell) | удалена из CI — нет Mac (код в разделе 5.2) |
 
 **Важно:** отдельный Windows-раннер не нужен — Windows-сборка делается
-кросс-компиляцией на Linux-раннере. macOS-джоба помечена опциональной:
-пайплайн будет зелёным даже без macOS-раннера.
+кросс-компиляцией на Linux-раннере.
 
 ---
 
@@ -20,15 +29,17 @@
 В GitLab: ваш проект → **Settings → CI/CD → Runners → Expand**.
 
 1. Выберите **New project runner**.
-2. Отметьте ОС: **Linux** (и, при наличии машины, **macOS**).
-3. Заполните теги: `senderest` (для Linux-раннера) — они должны
-   совпадать с тегами джоб в `.gitlab-ci.yml`.
-4. Нажмите **Create runner** — GitLab покажет команду регистрации с токеном
+2. Отметьте ОС: **Linux**.
+3. Заполните теги: **`senderest`** — должен совпадать с тегами джоб
+   в `.gitlab-ci.yml`.
+4. Нажмите **Create runner** — GitLab покажет токен
    вида `glrt-XXXXXXXXXXXXXXXXXXXX`.
 
 > В GitLab 16+ токен показывается сразу при создании раннера; отдельная команда
 > `gitlab-runner register` с interactive-вводом не требуется — GitLab даёт
 > готовую однострочную команду `docker run ... register`.
+>
+> ⚠️ Токен показывается один раз. Не сохранили — удалите раннер и создайте новый.
 
 ---
 
@@ -93,7 +104,58 @@ docker run --rm rust:1.99 cargo --version
 
 ---
 
-## 3. Windows-раннер (не обязателен)
+## 3. Дополнительный Linux-раннер на сервере (Debian/Ubuntu)
+
+Второй раннер (например, на сервере, где стоит GitLab) даёт сборки 24/7,
+независимо от локального ПК. Тот же Docker executor.
+
+### 3.1. Установите Docker на сервере
+
+```bash
+curl -fsSL https://get.docker.com | sudo sh
+sudo systemctl enable --now docker
+docker --version
+```
+
+### 3.2. Создайте раннер в GitLab и зарегистрируйте
+
+Новый токен (Settings → CI/CD → Runners → New project runner, тег `senderest`),
+затем на сервере:
+
+```bash
+docker run -d --name gitlab-runner --restart always \
+  -v gitlab-runner-config:/etc/gitlab-runner \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  gitlab/gitlab-runner:latest
+
+docker run --rm -v gitlab-runner-config:/etc/gitlab-runner \
+  gitlab/gitlab-runner:latest register --non-interactive \
+  --url "https://server-kost.ru:8106" \
+  --token "glrt-НОВЫЙ-ТОКЕН" \
+  --executor docker \
+  --docker-image "rust:1.99" \
+  --docker-volumes /cache \
+  --description "server-docker"
+
+# Поднять параллелизм (по рекомендации из лога runner'а)
+docker exec gitlab-runner sh -c \
+  "sed -i 's/concurrent = 1/concurrent = 4/' /etc/gitlab-runner/config.toml"
+docker restart gitlab-runner
+```
+
+Проверка: `docker exec gitlab-runner gitlab-runner verify` → is valid,
+`docker logs gitlab-runner --tail 5` → «Checking for jobs...».
+
+> Если GitLab и раннер на одном хосте и домен не резолвится из контейнера —
+> используйте IP сервера в `--url`.
+
+Оба раннера (локальный и серверный) с тегом `senderest` работают параллельно;
+GitLab сам распределяет джобы. Первый прогон на новом раннере долгий (~5–7 мин,
+скачивание зависимостей), далее кэш.
+
+---
+
+## 4. Windows-раннер (не обязателен)
 
 Windows-сборка выполняется кросс-компиляцией на Linux-раннере, поэтому
 Windows-раннер **не требуется**. Но если хотите нативную сборку на Windows-машине:
@@ -130,12 +192,12 @@ cd C:\GitLabRunner
 
 ---
 
-## 4. macOS-раннер
+## 5. macOS-раннер
 
 > **Актуальное состояние (2026-11):** macOS-джоба удалена из пайплайна —
 > Mac-железа нет. Ниже — что сделать, когда Mac появится.
 
-### 4.1. Когда появится Mac: установка раннера
+### 5.1. Когда появится Mac: установка раннера
 
 ```bash
 brew install gitlab-runner
@@ -159,7 +221,7 @@ gitlab-runner register \
 - Xcode Command Line Tools: `xcode-select --install`
 - Проверить: `cargo --version && hdiutil help` (для создания .dmg)
 
-### 4.2. Вернуть джобу в пайплайн
+### 5.2. Вернуть джобу в пайплайн
 
 Джоба удалена из `.gitlab-ci.yml` — её код сохранён ниже. После подключения
 раннера с тегом `macos` добавьте этот блок обратно (после `build:windows`):
@@ -205,7 +267,7 @@ build:macos:
     expire_in: 1 week
 ```
 
-### 4.3. Ручная сборка .dmg без раннера (на любом Mac за 5 минут)
+### 5.3. Ручная сборка .dmg без раннера (на любом Mac за 5 минут)
 
 Если разово нужен dmg (собрать у друга/на работе/в аренду на час):
 
@@ -253,7 +315,7 @@ hdiutil create -volname SendeREST -srcfolder SendeREST.app -ov -format UDZO Send
 
 ---
 
-## 5. Альтернатива: Linux-раннер без Docker (shell executor)
+## 6. Альтернатива: Linux-раннер без Docker (shell executor)
 
 Если Docker на машине-раннере использовать нельзя:
 
@@ -279,7 +341,7 @@ sudo usermod -aG docker gitlab-runner  # если нужен docker внутри
 
 ---
 
-## 6. Проверка пайплайна
+## 7. Проверка пайплайна
 
 После регистрации раннеров:
 
@@ -291,11 +353,11 @@ sudo usermod -aG docker gitlab-runner  # если нужен docker внутри
    - `artifacts/linux/SendeREST-linux-x86_64`
    - `artifacts/deb/sendrest-linux-amd64.deb`
    - `artifacts/windows/SendeREST-windows-x86_64.exe`
-   - `SendeREST-macos.dmg` — собирается вручную (см. раздел 4.3), в CI нет
+   - `SendeREST-macos.dmg` — собирается вручную (см. раздел 5.3), в CI нет
 
 ---
 
-## 7. Частые проблемы (реально встретившиеся)
+## 8. Частые проблемы (реально встретившиеся)
 
 | Проблема | Решение |
 |---|---|

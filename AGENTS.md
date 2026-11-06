@@ -201,7 +201,7 @@
   удалена из `.gitlab-ci.yml` полностью (ранее была `when: manual`, но висела
   в stuck и шумела в UI). Пайплайн теперь: test:linux → build:linux +
   build:windows → package:deb.
-- Код джобы сохранён в `docs/runners-setup.md` (раздел 4.2) — при появлении Mac
+- Код джобы сохранён в `docs/runners-setup.md` (раздел 5.2) — при появлении Mac
   блок возвращается в CI после регистрации раннера с тегом `macos`.
 - Там же (4.3) — инструкция ручной сборки .app/.dmg на любом Mac за 5 минут
   (git clone → cargo build → Info.plist → hdiutil), для разовых сборок.
@@ -307,7 +307,7 @@
 - [x] ~~Зарегистрировать раннер~~ — Docker-раннер `linux-docker` подключён
       (https://server-kost.ru:8106, concurrent=4), `test:linux` подхвачен.
 - [ ] macOS-сборка: джоба удалена из CI (нет Mac); при появлении Mac — вернуть
-      из docs/runners-setup.md (раздел 4.2) + раннер с тегом `macos`.
+      из docs/runners-setup.md (раздел 5.2) + раннер с тегом `macos`.
 - [ ] Артефакты: иконка приложения (сейчас desktop-файл без icon-файла).
 - [ ] Windows: подпись exe (signtool) при необходимости.
 - [ ] macOS: кодовая подпись и нотаризация (codesign, notarytool) для распространения.
