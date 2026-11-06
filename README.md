@@ -50,9 +50,10 @@ cargo build --release   # оптимизированная сборка
 |---|---|---|
 | Linux (Debian/Ubuntu) | `sendrest-linux-amd64.deb` + бинарник | нативная сборка |
 | Windows 10/11 | `SendeREST-windows-x86_64.exe` | кросс-сборка mingw на Linux-раннере |
-| macOS | `SendeREST.app` + `SendeREST-macos.dmg` | нативная сборка на macOS-раннере |
+| macOS | `SendeREST-macos.dmg` | собирается вручную (см. docs/runners-setup.md, раздел 4.3) |
 
 Настройка раннеров описана в [docs/runners-setup.md](docs/runners-setup.md).
+macOS-джобы в CI нет (нет Mac-железа); при появлении Mac её код там же, в разделе 4.2.
 
 Локальная кросс-сборка Windows (если установлен mingw-w64):
 

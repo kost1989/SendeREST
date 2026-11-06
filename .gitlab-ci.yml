@@ -134,49 +134,7 @@ build:windows:
     expire_in: 1 week
 
 # ---------------------------------------------------------------------------
-# macOS: нативная сборка на macOS-раннере (shell executor).
-# when: manual — джоба НЕ запускается автоматически (нет macOS-раннера);
-# запускается вручную кнопкой ▶ в GitLab, когда раннер подключён.
-# allow_failure: true — даже если упадёт, пайплайн останется зелёным.
+# macOS-сборка удалена из пайплайна: нет macOS-раннера и Mac-железа.
+# Когда появится Mac — см. docs/runners-setup.md, раздел «macOS-раннер»:
+# там же инструкция ручной сборки .app/.dmg одной командой.
 # ---------------------------------------------------------------------------
-build:macos:
-  stage: build
-  tags: [macos]
-  when: manual
-  allow_failure: true
-  cache:
-    key: cargo-macos
-    paths:
-      - .cargo/
-      - target/
-  script:
-    - cargo build --release
-    # Собираем .app bundle
-    - |
-      APP="artifacts/macos/SendeREST.app/Contents/MacOS"
-      mkdir -p "$APP" artifacts/macos/SendeREST.app/Contents/Resources
-      cp target/release/SendeREST "$APP/SendeREST"
-      chmod +x "$APP/SendeREST"
-    - |
-      cat > artifacts/macos/SendeREST.app/Contents/Info.plist <<EOF
-      <?xml version="1.0" encoding="UTF-8"?>
-      <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-      <plist version="1.0">
-      <dict>
-        <key>CFBundleName</key><string>SendeREST</string>
-        <key>CFBundleIdentifier</key><string>com.sendrest.app</string>
-        <key>CFBundleVersion</key><string>${PACKAGE_VERSION:-0.1.0}</string>
-        <key>CFBundleShortVersionString</key><string>${PACKAGE_VERSION:-0.1.0}</string>
-        <key>CFBundleExecutable</key><string>SendeREST</string>
-        <key>CFBundlePackageType</key><string>APPL</string>
-        <key>LSMinimumSystemVersion</key><string>10.13</string>
-      </dict>
-      </plist>
-      EOF
-    - mkdir -p artifacts/dmg
-    - hdiutil create -volname SendeREST -srcfolder artifacts/macos/SendeREST.app -ov -format UDZO artifacts/dmg/SendeREST-macos.dmg
-  artifacts:
-    name: "sendrest-macos-$CI_COMMIT_SHORT_SHA"
-    paths:
-      - artifacts/
-    expire_in: 1 week

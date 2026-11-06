@@ -195,6 +195,23 @@
   — джоба запускается только вручную кнопкой в GitLab, когда появится macOS-раннер;
   `allow_failure: true` сохранён (упадёт — пайплайн останется зелёным).
 
+### Сессия 8.2 — удаление macOS-джобы из CI (2026-11-06)
+
+- **Решение по macOS**: Mac-железа нет и не предвидится — джоба `build:macos`
+  удалена из `.gitlab-ci.yml` полностью (ранее была `when: manual`, но висела
+  в stuck и шумела в UI). Пайплайн теперь: test:linux → build:linux +
+  build:windows → package:deb.
+- Код джобы сохранён в `docs/runners-setup.md` (раздел 4.2) — при появлении Mac
+  блок возвращается в CI после регистрации раннера с тегом `macos`.
+- Там же (4.3) — инструкция ручной сборки .app/.dmg на любом Mac за 5 минут
+  (git clone → cargo build → Info.plist → hdiutil), для разовых сборок.
+- Документация runners-setup приведена к фактическому состоянию: исправлены
+  команды регистрации (без `--tag-list` — запрещён с auth-токеном), URL GitLab
+  (`https://server-kost.ru:8106/`), раздел «Частые проблемы» дополнен реально
+  встретившимися ошибками: stuck-джобы, reserved config при регистрации,
+  **413 Request Entity Too Large** (лимит nginx client_max_body_size — чинится
+  на реверс-прокси и в gitlab.rb), MSRV rustc 1.88.
+
 ## Известные особенности
 
 - В egui 0.31 нет `egui::TabArea` — вкладки сделаны через `selectable_label`.
@@ -228,8 +245,8 @@
       локально в Docker (rust:1.99): тесты, Linux-сборка, .deb, Windows-кросс-сборка.
 - [x] ~~Зарегистрировать раннер~~ — Docker-раннер `linux-docker` подключён
       (https://server-kost.ru:8106, concurrent=4), `test:linux` подхвачен.
-- [ ] macOS-джоба переведена в `when: manual` — запустить вручную после
-      подключения macOS-раннера.
+- [ ] macOS-сборка: джоба удалена из CI (нет Mac); при появлении Mac — вернуть
+      из docs/runners-setup.md (раздел 4.2) + раннер с тегом `macos`.
 - [ ] Артефакты: иконка приложения (сейчас desktop-файл без icon-файла).
 - [ ] Windows: подпись exe (signtool) при необходимости.
 - [ ] macOS: кодовая подпись и нотаризация (codesign, notarytool) для распространения.

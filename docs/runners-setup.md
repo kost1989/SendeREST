@@ -59,8 +59,10 @@ docker run --rm -it -v gitlab-runner-config:/etc/gitlab-runner \
   --description "linux-docker-runner"
 ```
 
-Затем в **Settings → CI/CD → Runners** у раннера включите тег `linux`
-(или укажите его при регистрации: `--tag-list "linux"`).
+Затем в **Settings → CI/CD → Runners** убедитесь, что у раннера включён тег `linux`
+(теги задаются на сервере при создании раннера; `--tag-list` при регистрации
+с auth-токеном `glrt-...` запрещён — GitLab вернёт ошибку
+`Runner configuration ... is reserved`).
 
 ### 2.3. Проверка
 
@@ -112,12 +114,13 @@ cd C:\GitLabRunner
 
 ```powershell
 .\gitlab-runner.exe register `
-  --url "https://ваш-gitlab.example.com/" `
+  --url "https://server-kost.ru:8106/" `
   --token "glrt-XXXXXXXX" `
   --executor shell `
-  --shell powershell `
-  --tag-list "windows"
+  --shell powershell
 ```
+
+Тег `windows` включается на сервере при создании раннера.
 
 На машине должен быть установлен Rust (rustup) и VS Build Tools / MSVC.
 
@@ -126,33 +129,126 @@ cd C:\GitLabRunner
 
 ---
 
-## 4. macOS-раннер (опционально)
+## 4. macOS-раннер
 
-Нужна машина Mac. Джоба `build:macos` помечена `allow_failure: true`, поэтому
-без неё всё будет работать.
+> **Актуальное состояние (2026-11):** macOS-джоба удалена из пайплайна —
+> Mac-железа нет. Ниже — что сделать, когда Mac появится.
 
-### 4.1. Установка
+### 4.1. Когда появится Mac: установка раннера
 
 ```bash
 brew install gitlab-runner
 brew services start gitlab-runner
 ```
 
-### 4.2. Регистрация
+Регистрация (создайте раннер в GitLab: Settings → CI/CD → Runners →
+New project runner, тег `macos`; теги задаются на сервере, в команде
+регистрации их указывать не нужно):
 
 ```bash
 gitlab-runner register \
-  --url "https://ваш-gitlab.example.com/" \
+  --url "https://server-kost.ru:8106/" \
   --token "glrt-XXXXXXXX" \
-  --executor shell \
-  --tag-list "macos"
+  --executor shell
 ```
 
-### 4.3. Требования на Mac
+Требования на Mac:
 
 - Rust: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
 - Xcode Command Line Tools: `xcode-select --install`
 - Проверить: `cargo --version && hdiutil help` (для создания .dmg)
+
+### 4.2. Вернуть джобу в пайплайн
+
+Джоба удалена из `.gitlab-ci.yml` — её код сохранён ниже. После подключения
+раннера с тегом `macos` добавьте этот блок обратно (после `build:windows`):
+
+```yaml
+build:macos:
+  stage: build
+  tags: [macos]
+  cache:
+    key: cargo-macos
+    paths:
+      - .cargo/
+      - target/
+  script:
+    - cargo build --release
+    - |
+      APP="artifacts/macos/SendeREST.app/Contents/MacOS"
+      mkdir -p "$APP" artifacts/macos/SendeREST.app/Contents/Resources
+      cp target/release/SendeREST "$APP/SendeREST"
+      chmod +x "$APP/SendeREST"
+    - |
+      cat > artifacts/macos/SendeREST.app/Contents/Info.plist <<EOF
+      <?xml version="1.0" encoding="UTF-8"?>
+      <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+      <plist version="1.0">
+      <dict>
+        <key>CFBundleName</key><string>SendeREST</string>
+        <key>CFBundleIdentifier</key><string>com.sendrest.app</string>
+        <key>CFBundleVersion</key><string>${PACKAGE_VERSION:-0.1.0}</string>
+        <key>CFBundleShortVersionString</key><string>${PACKAGE_VERSION:-0.1.0}</string>
+        <key>CFBundleExecutable</key><string>SendeREST</string>
+        <key>CFBundlePackageType</key><string>APPL</string>
+        <key>LSMinimumSystemVersion</key><string>10.13</string>
+      </dict>
+      </plist>
+      EOF
+    - mkdir -p artifacts/dmg
+    - hdiutil create -volname SendeREST -srcfolder artifacts/macos/SendeREST.app -ov -format UDZO artifacts/dmg/SendeREST-macos.dmg
+  artifacts:
+    name: "sendrest-macos-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - artifacts/
+    expire_in: 1 week
+```
+
+### 4.3. Ручная сборка .dmg без раннера (на любом Mac за 5 минут)
+
+Если разово нужен dmg (собрать у друга/на работе/в аренду на час):
+
+```bash
+# 1. Установить Rust, если нет
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+# 2. Забрать код
+git clone https://server-kost.ru:8106/dev-utils/senderest.git
+cd senderest
+
+# 3. Собрать
+cargo build --release
+
+# 4. Собрать .app bundle
+APP=SendeREST.app/Contents/MacOS
+mkdir -p "$APP" SendeREST.app/Contents/Resources
+cp target/release/SendeREST "$APP/SendeREST" && chmod +x "$APP/SendeREST"
+cat > SendeREST.app/Contents/Info.plist <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>SendeREST</string>
+  <key>CFBundleIdentifier</key><string>com.sendrest.app</string>
+  <key>CFBundleVersion</key><string>0.1.0</string>
+  <key>CFBundleExecutable</key><string>SendeREST</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSMinimumSystemVersion</key><string>10.13</string>
+</dict>
+</plist>
+EOF
+
+# 5. Упаковать в dmg
+hdiutil create -volname SendeREST -srcfolder SendeREST.app -ov -format UDZO SendeREST-macos.dmg
+```
+
+Готовый `SendeREST-macos.dmg` заберите с Mac (AirDrop/флешка/облако) и
+распространяйте. Без подписи (codesign) при первом запуске пользователю
+нужно ПКМ → Open — это нормально для не-MAS-приложений.
+
+> **Примечание:** macOS легально запускать только на железе Apple.
+> Вариант «macOS VM на Linux-сервере» (OSX-KVM/Docker-OSX) технически возможен,
+> но нарушает EULA Apple и не рекомендуется.
 
 ---
 
@@ -168,10 +264,9 @@ sudo apt install gitlab-runner   # Debian/Ubuntu
 sudo dnf install gitlab-runner   # Fedora/RHEL
 
 sudo gitlab-runner register \
-  --url "https://ваш-gitlab.example.com/" \
+  --url "https://server-kost.ru:8106/" \
   --token "glrt-XXXXXXXX" \
-  --executor shell \
-  --tag-list "linux"
+  --executor shell
 
 sudo usermod -aG docker gitlab-runner  # если нужен docker внутри джоб
 ```
@@ -191,22 +286,22 @@ sudo usermod -aG docker gitlab-runner  # если нужен docker внутри
 2. Откройте **Build → Pipelines** — должен запуститься пайплайн:
    - `test:linux` → `build:linux` → `package:deb` (зелёные)
    - `build:windows` (зелёный, кросс-сборка)
-   - `build:macos` — будет в статусе *pending/stuck* (ждёт тег `macos`) и
-     автоматически пропустится как `allow_failure`.
 3. Артефакты появятся в разделе **Pipelines → <пайплайн> → Job artifacts**:
    - `artifacts/linux/SendeREST-linux-x86_64`
    - `artifacts/deb/sendrest-linux-amd64.deb`
    - `artifacts/windows/SendeREST-windows-x86_64.exe`
-   - `artifacts/dmg/SendeREST-macos.dmg` (при наличии macOS-раннера)
+   - `SendeREST-macos.dmg` — собирается вручную (см. раздел 4.3), в CI нет
 
 ---
 
-## 7. Частые проблемы
+## 7. Частые проблемы (реально встретившиеся)
 
 | Проблема | Решение |
 |---|---|
-| Джоба висит в *pending* (stuck) | Теги джобы не совпадают с тегами раннера. Проверьте теги в Settings → CI/CD → Runners. Уберите `tags` из джобы или включите «Run untagged jobs» у раннера. |
+| Джоба висит в *pending* (stuck), «no runners that match tags» | Теги джобы не совпадают с тегами раннера. Создайте раннер с нужным тегом в Settings → CI/CD → Runners. Так было с `test:linux` до подключения раннера. |
+| `FATAL: Runner configuration ... is reserved ... cannot be specified when registering with a runner authentication token` | В GitLab 16+ `--tag-list`, `--paused`, `--run-untagged` и пр. задаются на сервере при создании раннера, а не в команде `register`. Регистрируйте только с `--url`, `--token`, `--executor`, `--docker-image`. |
+| `413 Request Entity Too Large` при загрузке артефактов | Лимит nginx на загрузку (по умолчанию 1 МБ). В реверс-прокси и в GitLab: `client_max_body_size 250m;` (реверс) и `nginx['client_max_body_size'] = '250m'` в `gitlab.rb`/`GITLAB_OMNIBUS_CONFIG` + reconfigure/reload. После правки — Retry джоб. |
+| `image@0.25.10 requires rustc 1.88` | Старый образ rust в CI. Обновите образ в `.gitlab-ci.yml` (используем `rust:1.99`). |
 | `docker: command not found` в джобе | Раннер зарегистрирован как `shell`, а не `docker`. Перерегистрируйте с `--executor docker`. |
-| Медленные сборки | Проверьте, что cache работает (в логе джобы секция «Restoring cache»). Первая сборка всегда долгая (~5–10 мин), следующие быстрее. |
-| Ошибка `hdiutil` в macOS-джобе | macOS-джоба требует GUI-сессию/диск. Проверьте, что раннер запущен от пользователя с правами на `hdiutil`. |
-| Windows: linker не найден | В кросс-сборке используется mingw (`x86_64-w64-mingw32-gcc`). Он устанавливается в `before_script` джобы автоматически. |
+| Медленные сборки | Проверьте, что cache работает (в логе джобы секция «Restoring cache» → «Successfully extracted cache»). Первая сборка долгая (~5 мин), следующие ~1 мин. |
+| Windows: linker не найден | В кросс-сборке используется mingw (`x86_64-w64-mingw32-gcc`). Устанавливается в `before_script` джобы автоматически. |
