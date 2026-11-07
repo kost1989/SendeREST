@@ -24,6 +24,92 @@ pub struct ResponseInfo {
 /// Результат отправки запроса.
 pub type ResponseResult = Result<ResponseInfo, String>;
 
+#[cfg(test)]
+mod error_chain_tests {
+    use super::error_chain;
+    use std::error::Error;
+    use std::fmt;
+
+    /// Трехуровневая ошибка, имитирующая reqwest -> hyper-util -> io::Error.
+    #[derive(Debug)]
+    struct Outer;
+    impl fmt::Display for Outer {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "error sending request")
+        }
+    }
+    impl Error for Outer {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(&Middle)
+        }
+    }
+
+    #[derive(Debug)]
+    struct Middle;
+    impl fmt::Display for Middle {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "dns error")
+        }
+    }
+    impl Error for Middle {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(&Root)
+        }
+    }
+
+    #[derive(Debug)]
+    struct Root;
+    impl fmt::Display for Root {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "failed to lookup address information: Temporary failure in name resolution")
+        }
+    }
+    impl Error for Root {}
+
+    #[test]
+    fn error_chain_contains_root_cause() {
+        let text = error_chain(&Outer);
+        assert_eq!(
+            text,
+            "error sending request: dns error: failed to lookup address \
+             information: Temporary failure in name resolution"
+        );
+    }
+
+    #[test]
+    fn error_chain_of_single_error_has_no_separators() {
+        assert_eq!(error_chain(&Root), Root.to_string());
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    /// Реальный HTTPS-запрос через send_request — в debug И в release
+    /// (`cargo test --release`). Проверяет, что rustls/reqwest работают
+    /// под оптимизацией (диагностика «ошибки сети» в релизных сборках).
+    #[test]
+    #[ignore] // требует доступа в интернет; запускается вручную: cargo test --release -- --ignored
+    fn release_real_https_request() {
+        let request = HttpRequest {
+            method: "GET".into(),
+            url: "https://httpbin.org/get".into(),
+            ..Default::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(send_request(request));
+        match &result {
+            Ok(info) => println!("OK: статус {} за {} мс", info.status, info.duration_ms),
+            Err(e) => panic!("Ошибка сети: {e}"),
+        }
+        result.expect("запрос должен завершиться успехом");
+    }
+}
+
 /// Отправляет запрос асинхронно. Вызывается из tokio-таска.
 pub async fn send_request(request: HttpRequest) -> ResponseResult {
     let start = Instant::now();
@@ -36,6 +122,9 @@ pub async fn send_request(request: HttpRequest) -> ResponseResult {
 
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        // Отдельный таймаут на установку соединения (DNS + TCP): без него
+        // недоступный хост держит пользователя в неведении все 30 секунд.
+        .connect_timeout(std::time::Duration::from_secs(10))
         .danger_accept_invalid_certs(true)
         .build()
         .map_err(|e| format!("Не удалось создать HTTP-клиент: {e}"))?
@@ -56,7 +145,15 @@ pub async fn send_request(request: HttpRequest) -> ResponseResult {
     let response = builder
         .send()
         .await
-        .map_err(|e| format!("Ошибка сети: {e}"))?;
+        .map_err(|e| {
+            // Display у reqwest показывает только «error sending request for url (…)»,
+            // а реальная причина (dns error, connection refused, network unreachable и
+            // т.п.) лежит глубже — в цепочке source(). Собираем её целиком, иначе
+            // диагностика на других машинах невозможна.
+            let chain = error_chain(&e);
+            eprintln!("[SendeREST] запрос не удался: {chain}");
+            format!("Ошибка сети: {chain}")
+        })?;
 
     let status = response.status().as_u16();
     let reason = {
@@ -92,6 +189,20 @@ pub async fn send_request(request: HttpRequest) -> ResponseResult {
         headers,
         body,
     })
+}
+
+/// Разворачивает цепочку ошибок (error -> source -> source …) в текст вида
+/// «корневая ошибка: причина: причина». Display у reqwest/hyper печатает
+/// только общий заголовок, а настоящая причина (от ОС: «connection refused»,
+/// «Name or service not known» и т.п.) доступна только через source().
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![e.to_string()];
+    let mut current = e.source();
+    while let Some(src) = current {
+        parts.push(src.to_string());
+        current = src.source();
+    }
+    parts.join(": ")
 }
 
 /// Резервное декодирование не-UTF-8 тела по параметру charset из Content-Type.

@@ -285,6 +285,36 @@
     в README/AGENTS обновлены на 5.2/5.3/8;
   - в частных проблемах: MSRV rustc 1.88, дубли полей в deb-control.
 
+### Сессия 12 — диагностика «Ошибка сети»: полный error-chain (2026-11-07)
+
+- **Симптом**: на Debian (Kubuntu 26.04) и Windows приложение при любых запросах
+  (и http://, и https://) пишет «Ошибка сети»; на CachyOS работает. Сборки из CI
+  (release, rust:1.99), локальная release-сборка и тест в том же контейнере на
+  dev-машине — работают.
+- **Найденный баг диагностики** (главная причина невозможности разобраться):
+  `Display` у reqwest 0.12 печатает только «error sending request for url (…)»,
+  а `Display` у `hyper_util::ConnectError` — только «dns error» /
+  «connection error». Реальная причина (ошибка ОС: «Connection refused»,
+  «Network is unreachable», «Temporary failure in name resolution» и т.д.)
+  доступна только через цепочку `Error::source()`, которую код терял. В UI все
+  сетевые ошибки выглядели одинаково бессодержательно — на любой машине.
+- **Исправления** (src/http_client.rs):
+  1) функция `error_chain()` — разворачивает цепочку source() в строку
+     «reqwest: hyper: причина ОС»; теперь в панели ответа видна настоящая причина;
+  2) полная цепочка дублируется в stderr (eprintln) — можно запускать из терминала
+     и читать лог;
+  3) добавлен `.connect_timeout(10s)` — недоступный хост не держит все 30 с.
+- **Тесты**: +2 на error_chain (трёхуровневая цепочка, одиночная ошибка) —
+  итого 24 (+1 #[ignore] сетевой smoke-тест `release_real_https_request`,
+  запускается `cargo test --release -- --ignored`, работает и в rust:1.99).
+- **Что это даёт**: при следующем воспроизведении «Ошибка сети» в UI будет
+  видна корневая причина (например, «dns error: Temporary failure in name
+  resolution» или «connect error: Connection refused (os error 111)») — по ней
+  сразу станет ясно, проблема ли в DNS, файрволе, IPv6 или TLS.
+- Если причина окажется в DNS на целевых машинах — рассмотреть фичу
+  `hickory-dns` у reqwest (системный резолвер через getaddrinfo может
+  отличаться между дистрибутивами).
+
 ## Известные особенности
 
 - В egui 0.31 нет `egui::TabArea` — вкладки сделаны через `selectable_label`.
@@ -314,6 +344,10 @@
 - В deb-control каждое поле указывается ОДИН раз; dpkg-deb падает с
   «duplicate value for ... field» при дублировании. Пакет `vulkan-icd` в Debian
   не существует — реальное имя `mesa-vulkan-drivers`.
+- В reqwest/hyper `Display` ошибок НЕ включает корневую причину — она в цепочке
+  `Error::source()`. Для сообщений пользователю использовать `error_chain()`
+  (src/http_client.rs), иначе все сетевые ошибки выглядят как «error sending
+  request» без деталей.
 - В CI Windows собирается кросс-компиляцией на Linux-раннере (mingw-w64),
   отдельный Windows-раннер не нужен; macOS-джоба опциональна (allow_failure).
 - Минимальный rustc для сборки — 1.88 (требуют image/wayland-protocols);
