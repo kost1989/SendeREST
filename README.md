@@ -73,6 +73,17 @@ sendrest   # запуск
 Пакет содержит бинарь для x86_64, зависимости: только libc + X11/Wayland/OpenGL
 рантайм-библиотеки (есть на любом десктопе); WebKit/GTK не нужны.
 
+**AppImage — запуск без установки (любой дистрибутив):**
+
+```bash
+chmod +x SendeREST-x86_64.AppImage
+./SendeREST-x86_64.AppImage
+```
+
+Для запуска на системах без FUSE: `./SendeREST-x86_64.AppImage --appimage-extract`
+и затем `squashfs-root/AppRun`. Требования те же: libc + X11/Wayland/OpenGL
+рантайм-библиотеки.
+
 Локальная кросс-сборка Windows (если установлен mingw-w64):
 
 ```bash
@@ -85,10 +96,12 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ```
 src/
-├── main.rs         — точка входа (eframe)
+├── main.rs         — точка входа (eframe), иконка окна
 ├── curl_parser.rs  — парсер curl-команд + юнит-тесты
 ├── http_client.rs  — отправка запросов (reqwest), декодирование ответов
 └── ui.rs           — интерфейс (egui): формы, вкладки, таблицы
+assets/             — иконки (PNG 16–256, .ico для Windows)
+build.rs            — встраивание .ico в exe (только под Windows-таргет)
 ```
 
 ## Примеры импорта curl

@@ -11,7 +11,7 @@ pub struct HttpRequest {
 }
 
 /// Метаданные ответа для строки статуса под URL.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ResponseInfo {
     pub status: u16,
     pub reason: String,

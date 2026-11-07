@@ -8,7 +8,16 @@ fn main() -> Result<(), eframe::Error> {
     use egui_wgpu::wgpu;
     use egui_wgpu::WgpuConfiguration;
 
+    // Иконка окна и панели задач (встроена в бинарник на этапе компиляции)
+    let icon = eframe::icon_data::from_png_bytes(&include_bytes!("../assets/SendeREST_256x256.png")[..])
+        .expect("Встроенная иконка assets/SendeREST_256x256.png должна быть валидным PNG");
+
     let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
+            // Wayland: композитор ищет иконку по app_id в .desktop-файлах;
+            // имя совпадает с desktop-файлом из .deb/AppImage (sendrest.desktop)
+            .with_app_id("sendrest"),
         // Рендерер wgpu (Vulkan/DX12/Metal) вместо glow (OpenGL):
         // на Windows 10 часто нет нормального OpenGL 2.0+ (старые драйверы,
         // RDP, виртуалки) — из-за этого glow падает с ошибкой

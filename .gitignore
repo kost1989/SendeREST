@@ -4,3 +4,5 @@
 /artifacts
 /pkg
 /.idea/
+/SendeREST-*.AppImage
+/AppDir
