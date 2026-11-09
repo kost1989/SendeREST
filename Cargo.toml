@@ -22,6 +22,7 @@ encoding_rs = "0.8"
 
 # Работа с буфером обмена (импорт curl); wayland-data-control — для сессий Wayland
 arboard = { version = "3", features = ["wayland-data-control"] }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 
 [profile.release]
 # Оптимизация размера для дистрибутивов

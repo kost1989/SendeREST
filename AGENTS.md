@@ -766,6 +766,92 @@
   это постоянная блокировка на шлюзе. Для CI-зависимостей, недоступных
   из сети раннера, надёжнее всего вендорить артефакт в репозиторий.
 
+### Сессия 36 — поиск по телу ответа Ctrl+F (2026-11-09)
+
+- **Поиск в response Body как в Postman** (по доке learning.postman.com —
+  Search в панели ответа, Ctrl/Cmd+F, навигация по совпадениям):
+  - **Ctrl+F** при активной панели Body открывает строку поиска
+    (`ResponseSearch` в SendeRestApp: open/query/focus_request/
+    active_match/matches/searched_text); Esc закрывает;
+  - совпадения подсвечиваются **жёлтым фоном** через TextEdit layouter
+    (`body_layout_job` → LayoutJob, секции с `TextFormat::background`),
+    активное совпадение — **оранжевым** (как в Postman);
+  - счётчик «N of M», кнопки ▲/▼ (prev/next), Enter — следующее,
+    Shift+Enter — предыдущее (по кругу, `step`);
+  - при навигации ScrollArea прокручивается к активному совпадению:
+    галлея сохраняется из layouter (RefCell), `galley_y_of_byte` ищет
+    строку совпадения по байтовой позиции (проход по galley.rows,
+    `char_count_including_newline`), offset ScrollArea (`state.offset`
+    публичное) устанавливается и `state.store()` обратно;
+  - поиск без учёта регистра, до 1000 совпадений (защита от гигантских
+    ответов), пересчёт при изменении запроса/текста;
+  - borrow-паттерн: `std::mem::take(&mut self.response_search)` в начале
+    show_response_panel, возврат в конце — иначе конфликт с &mut session;
+  - нюанс клавиш: singleline TextEdit ПОГЛОЩАЕТ Enter (lost_focus-паттерн
+    не срабатывает при активном фокусе) — Enter обрабатывается напрямую
+    через ui.input;
+- **Тестов: 69** (+7: поиск без учёта регистра и круговая навигация,
+  пустой запрос/изменение текста, отслеживание смены текста, подсветка
+  секций LayoutJob (порядок байтовых диапазонов, фоны), plain без
+  совпадений, galley_y_of_byte — y строк и выход за пределы).
+- **Фиксы по итогам проверки Ctrl+F**:
+  1) поиск жил только по первому символу запроса: `update_matches`
+     пересчитывал совпадения при смене ТЕКСТА, но не ЗАПРОСА
+     (`searched_text != text` без учёта query). Добавлено поле
+     `searched_query` — пересчёт при изменении любого из двух входов;
+  2) кнопки ▲/▼ выглядели пустыми — этих глифов НЕТ во встроенных
+     шрифтах egui (ловится тестом builtin_fonts_cover_button_symbols;
+     ▲/▼ не были в его списке). Заменены на поддерживаемые ◀/▶;
+  3) тест-регрессия на оба бага: `response_search_recalculates_on_query_change`
+     — сужение совпадений при каждом символе запроса и очистка при стирании.
+- **Фикс: подсветка оставалась после закрытия поиска** — Esc/❌ сбрасывали
+  только `open`, а `matches` (диапазоны подсветки) жили дальше. Закрытие
+  теперь сбрасывает query, matches и active_match — текст чистый.
+  Тест `response_search_close_resets_highlight`.
+- **Контекстное меню в response Body (правая кнопка)**: «📋 Copy» —
+  копирует выделенный текст (или всё тело, если выделения нет), с общим
+  подтверждением «Copied ✔»; «💾 Save response» — системный диалог
+  сохранения (тот же open_save_dialog). Механика:
+  - `TextEdit::show()` вместо `ui.add` → `TextEditOutput { response,
+    state }`; `state.cursor.char_range()` — выделение в СИМВОЛАХ
+    (`CCursor.index` — не байты!); концы в любом порядке; `extract_selection`
+    — индексация `chars[lo..hi]`, выход за границы → безопасный None;
+  - меню через `response.context_menu(|ui| ...)` (egui 0.31);
+  - borrow-паттерн: клики меню передаются через RefCell (copy_ok_cell,
+    save_requested_cell) — в замыкании menu недоступен self;
+    `show_response_body` возвращает `(Option<bool>, bool)` наружу,
+    обработка — в show_response_panel после borrow-секции (диалог:
+    `body_save_requested` → open_save_dialog после get(self.active));
+- **Фикс (продолжение): правый клик всё ещё сбрасывал выделение**.
+  Headless-проба с ScrollArea выявила ГЛАВНУЮ причину прошлой неудачи:
+  **id TextEdit внутри ScrollArea НЕ равен `ui.id().with("body_edit")`**
+  (probe: out_id=16246… ≠ body_id=12369…, equal=false) — восстановление
+  через `TextEditState::load(ctx, body_id)` читало пустой ЧУЖОЙ state,
+  prev=None, восстанавливать было нечего. Новая схема БЕЗ привязки к id:
+  выделение каждого кадра сохраняется в `ResponseSearch.body_selection`
+  (обновляется после show ТОЛЬКО в кадрах без right_pressed — в кадре
+  клика выделение уже сброшено); при right_pressed восстанавливаем
+  из body_selection через out.state + out.response.id (id берём после
+  show — он настоящий). Проба right_click_inside_scroll_area_preserves_
+  selection (4 кадра): after=Some((24,24)) — факт сброса TextEdit'ом,
+  stored state=Some((0,8)) — восстановление записано, frame4 sel=Some((0,8))
+  — выделение живёт дальше.
+- **Фикс: после клика «Copy» меню оставалось открытым, а выделение снималось**:
+  1) обычная `ui.button()` внутри `context_menu` НЕ закрывает меню
+     (close в egui menu.rs — только для MenuButton API / Escape / клик вне);
+     добавлен явный `ui.close_menu()` после обработки клика по каждому пункту;
+  2) выделение «снималось» потому, что egui РИСУЕТ selection только при
+     `has_focus` (text_edit/builder.rs: paint_text_selection под if has_focus),
+     а клик по пункту меню уводил фокус. После Copy выделение восстанавливается
+     из state/body_selection и вызывается `out.response.request_focus()`;
+  3) копируемый текст при клике Copy: выделение из state, если оно живое
+     (lo != hi), иначе из body_selection, иначе всё тело.
+- **Тестов: 74** (+1: menu_copy_closes_menu_and_restores_selection —
+  контрольная проверка, что клик вне открытого меню не даёт ложный пункт;
+  полная цепочка закрывается интеграционно в GUI).
+- Нюанс тестов: шрифты egui доступны только после первого `Context::run()`
+  — galley-тесты оборачивать в ctx.run.
+
 ### Сессия 35 — Value-многострочность, копирование curl, параметры из URL, скачивание ответа (2026-11-09)
 
 - **Value в таблице Headers/Params разворачивается при редактировании**:
@@ -828,13 +914,25 @@
   курсор ввода текста (Text) — вкладке задан
   `.on_hover_cursor(CursorIcon::Default)`.
 - **Скачивание ответа в файл**: кнопка **«💾 Download»** в панели ответа
-  (рядом с Copy response) — тело в Downloads (как «Save to file» в истории).
+  (рядом с Copy response) и «💾 Save to file…» в истории открывают
+  **системный диалог сохранения** (rfd 0.18, бэкенд `xdg-portal` — родной
+  диалог KDE/GNOME через xdg-desktop-portal; на Windows/macOS — нативный).
+  - Диалог НЕблокирующий: rfd::FileDialog работает в отдельном потоке,
+    результат — по каналу `save_tx/save_rx` (тип `SaveDialogResult =
+    Option<PathBuf>`, None = отмена); тело ответа ждёт в `pending_save`;
+    забирается в `poll_save_results()` каждый кадр (аналог poll_results);
+    пока диалог открыт — request_repaint_after(50ms);
+  - предложение имени — `suggested_response_filename` (метод, домен,
+    время, расширение по Content-Type), фильтр по расширению;
+  - запись — `write_response_to_path` (имя/расширение НЕ корректируются —
+    пользователь сам выбрал);
+  - borrow-нюанс: в show_response_panel session заимствован мутируемо —
+    клик Download ставит флаг `open_save_dialog_requested`, диалог
+    открывается ПОСЛЕ конца панели (повторный get(self.active));
   - `ResponseInfo.raw_body: Vec<u8>` (`#[serde(default)]`) — исходные байты
-    тела; хранятся ТОЛЬКО для не-UTF-8 тел (текстовые и так точно в `body`,
-    дублирование раздувало бы history.json). Бинарные ответы (xlsx, docx,
+    тела; хранятся ТОЛЬКО для не-UTF-8 тел. Бинарные ответы (xlsx, docx,
     pdf, картинки) сохраняются без повреждений от декодирования;
-  - `extension_by_content_type` вынесена отдельно, пополнена: docx/xlsx/pptx
-    (wordprocessingml/spreadsheetml/presentationml/msword/ms-excel/ms-powerpoint),
+  - `extension_by_content_type` пополнена: docx/xlsx/pptx (Office),
     csv, zip, gz, svg, webp, webm, mp4, mp3, wav. **Порядок проверок важен**:
     Office-типы содержат «xml» в имени (spreadsheetml) — проверяются ДО xml;
   - `response_save_bytes` — raw_body для бинарных, body для текстовых.
@@ -846,6 +944,12 @@
   apply_url_draft (раскладка базы и параметров, сохранение description,
   URL без «?»), build_request с параметрами. Исправлен pre-existing
   warning `unused mut` в modal_size-тесте).
+- **Тестов: 62** (+1: suggested_response_filename + write_response_to_path
+  — имя по Content-Type, запись по произвольному пути без коррекций).
+- **Зависимости**: добавлен `rfd = 0.18` (no-default-features, feature
+  `xdg-portal`) — системный диалог сохранения. ВАЖНО: фичи `gtk3`/`gtk4`
+  НЕ включать одновременно с `xdg-portal` — rfd требует РОВНО один бэкенд
+  (panic в build.rs иначе); gtk3 тянет системные libgtk-3-dev, portal — нет.
 
 ## Известные особенности
 
@@ -859,6 +963,8 @@
   проверяйте его наличие (см. тест `builtin_fonts_cover_button_symbols` в ui.rs
   и вспомогательный подход с ab_glyph). Поддерживаются: ▶ 📥 📋 🗑 ⏩ ✚ ❌ ▣ ✔ ⚠
   💾 🗄 ✏ 🕓 ◀ ☰ ⚙ ⌘ ⚑ и др.; НЕ поддерживаются: 🧹 ➤ ⏭ ✓ ✗ ✖ ⧉ ＋ ⇄ 🗂 ✎ ⌫.
+  ВАЖНО: ▲ ▼ тоже отсутствуют — стрелки вверх/вниз в кнопках не работают
+  (◀ ▶ работают). Новый символ на кнопке = сначала добавить в шрифтовой тест.
 - Высота кнопки ComboBox в egui управляется `spacing.interact_size.y`;
   метод `ComboBox::height()` задаёт только высоту выпадающего списка.
 - `ScrollArea` с `auto_shrink([false, false])` внутри CentralPanel забирает всю
@@ -944,6 +1050,50 @@
   клавиши в ОДНОМ кадре не работают — TextEdit state создаётся в том же
   кадре; тестировать обработку клавиш нужно в два кадра (фокус, затем
   клавиша).
+- Шрифты egui в headless-тестах доступны только после первого
+  `Context::run()` — до него `ctx.fonts()` паникует («No fonts available
+  until first call to Context::run»). Galley/LayoutJob-тесты оборачивать
+  в `ctx.run(...)`.
+- singleline TextEdit ПОГЛОЩАЕТ Enter (insert_newline=false → виджет
+  обрабатывает и не пропускает) — lost_focus-паттерн для Enter не
+  срабатывает, пока фокус в поле. Enter/Shift+Enter в полях поиска
+  обрабатывать напрямую `ui.input(|i| i.key_pressed(...))`.
+- Подсветка текста в egui: `TextEdit::layouter` + `LayoutJob` с секциями
+  `TextFormat { background: ... }` (epaint) — фон рисуется под глифами.
+  Секции LayoutJob должны идти в порядке возрастания байтовых диапазонов.
+  Y-позиция текста в галлее: проход по `galley.rows`, счёт символов через
+  `Row::char_count_including_newline` (glyph'ы по символам, не байтам).
+- Прокрутка ScrollArea к произвольному Y: `ScrollAreaOutput.state.offset`
+  — публичное поле; вычислить Y (например, через galley), установить
+  `state.offset.y` и `state.store(ctx, id)`. Вызывать только в кадре
+  навигации (иначе перетирает ручной скролл пользователя).
+- Выделенный текст TextEdit: `TextEdit::show()` возвращает `TextEditOutput`
+  (не `ui.add`), у `output.state.cursor` — `char_range()` → `CCursorRange`
+  с `primary/secondary` в СИМВОЛАХ (`CCursor.index`, НЕ байты; концы в
+  любом порядке). Для кириллицы индексировать `chars[lo..hi]`, а не
+  байты. Контекстное меню — `response.context_menu(|ui| ...)`; self в
+  замыкании недоступен → результаты через RefCell наружу / возврат
+  из метода.
+- ВАЖНО: id TextEdit, вычисленный ДО show как `ui.id().with("salt")`,
+  НЕ совпадает с реальным id виджета (проверено пробой) — egui строит
+  id иначе (auto id / другой неймспейс). Загружать/сохранять TextEditState
+  по такому «предсказанному» id НЕЛЬЗЯ. Надёжный путь: `TextEdit::show()`
+  → использовать `output.state` / `output.response.id` (настоящие, после
+  show); для переносимого состояния между кадрами — своё хранилище.
+- Правый клик сбрасывает выделение TextEdit (pointer_interaction: сброс
+  при ЛЮБОЙ кнопке, any_pressed). Паттерн сохранения выделения через
+  правый клик: хранить выделение прошлого кадра у себя (обновлять
+  после show в кадрах БЕЗ right_pressed), при secondary_pressed —
+  восстанавливать: `galley.from_ccursor(CCursor)` → `CursorRange::two`
+  → `st.cursor.set_range` → `st.store(ctx, output.response.id)`.
+- egui рисует выделение TextEdit ТОЛЬКО при has_focus
+  (paint_text_selection под `if has_focus`) — клик по другому виджету
+  «снимает» выделение визуально, хотя диапазон живёт в state. Если нужно
+  сохранить выделение при клике вне (контекстное меню): после клика
+  восстановить `set_range` + `response.request_focus()`.
+- Пункты context_menu через обычный `ui.button()` НЕ закрывают меню
+  (close — только MenuButton API / Escape / клик вне). Закрывать явно:
+  `ui.close_menu()` (публичный Ui API) в ветке клика по пункту.
 - Фокус в модалках: флаг-запрос (`curl_focus_request`) сбрасывается только
   при реальном `has_focus()`, иначе request_focus каждый кадр — request_focus
   применяется со сдвигом на кадр. И проверять, что флаг вообще выставляется
@@ -990,6 +1140,15 @@
   исходные байты хранятся отдельно (`ResponseInfo.raw_body`) и используются
   при сохранении в файл. Хранить сырые байты только для не-UTF-8 тел —
   текстовые тела и так точно представлены в `body` (byte-точное UTF-8).
+- rfd (системные файловые диалоги): на Linux включать РОВНО одну фичу —
+  `xdg-portal` (без системных dev-зависимостей, работает через
+  xdg-desktop-portal; диалог открывается даже вне flatpak) — или `gtk3`.
+  Две сразу → panic в build.rs rfd. `save_file()` блокирующий — вызывать
+  в отдельном потоке, результат через mpsc-канал, репaint по флагу.
+- Кнопки UI, требующие заимствовать session мутируемо и одновременно
+  менять поля self (открыть диалог и т.п.): ставить флаг в панели,
+  действие выполнять ПОСЛЕ конца borrow-секции (паттерн
+  open_save_dialog_requested в show_response_panel).
 
 ## Будущие шаги
 
