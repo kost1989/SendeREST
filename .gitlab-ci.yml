@@ -129,30 +129,15 @@ package:appimage:
   image: rust:1.99
   needs: [build:linux]
   dependencies: [build:linux]
-  # appimagetool кэшируется: GitHub из сети серверного раннера недоступен
-  # нестабильно (wget exit 4), качаем один раз и переиспользуем
-  cache:
-    key: appimagetool
-    paths:
-      - .cache/
   script:
+    # appimagetool лежит в репозитории (tools/): сеть серверного раннера до
+    # GitHub отдаёт 504 — скачивание из CI исключено. Обновлять файл командой:
+    #   curl -fSL -o tools/appimagetool-x86_64.AppImage \
+    #     https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
     # appimagetool — AppImage, в контейнере нет FUSE: извлекаем и запускаем AppRun
-    # Скачивание с ретраями: сеть раннера до githubusercontent нестабильна.
-    # Кэш попадает в джобу как .cache/appimagetool.AppImage — если файл уже
-    # там и не пуст, wget не запускается вовсе.
-    - |
-      if [ ! -s .cache/appimagetool.AppImage ]; then
-        mkdir -p .cache
-        wget --tries=5 --timeout=30 --continue \
-          -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage \
-          -O .cache/appimagetool.AppImage \
-        || curl -fSL --retry 5 --retry-delay 5 --connect-timeout 30 \
-          -o .cache/appimagetool.AppImage \
-          https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
-      fi
-      test -s .cache/appimagetool.AppImage
-    - chmod +x .cache/appimagetool.AppImage
-    - .cache/appimagetool.AppImage --appimage-extract >/dev/null
+    - test -s tools/appimagetool-x86_64.AppImage
+    - chmod +x tools/appimagetool-x86_64.AppImage
+    - ./tools/appimagetool-x86_64.AppImage --appimage-extract >/dev/null
     - mv squashfs-root /tmp/appimagetool
     # Структура AppDir по спецификации AppImage
     - |
