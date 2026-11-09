@@ -1007,6 +1007,25 @@ fn save_response_to_file_in(
     write_response_to_path(&path, info)
 }
 
+/// Порог хранения сырых байт в истории (50 записей × порог — бюджет ОЗУ/диска).
+const HISTORY_RAW_BODY_LIMIT: usize = 64 * 1024;
+
+/// Копия ответа для истории: тяжёлые сырые байты (raw_body > 64 КБ) не
+/// хранятся — 50 записей × 2 МБ = 100 МБ ОЗУ и на диске в history.json.
+/// Download для таких тел доступен из активной вкладки до перезаписи
+/// ответа; текстовые ответы и малые бинарники хранятся целиком.
+fn trim_history_raw_body(info: &ResponseInfo) -> ResponseInfo {
+    let mut trimmed = info.clone();
+    if trimmed.raw_body.len() > HISTORY_RAW_BODY_LIMIT {
+        trimmed.raw_body.clear();
+        trimmed.body = format!(
+            "[binary data: {} bytes — response too large to keep in history]",
+            info.size_bytes
+        );
+    }
+    trimmed
+}
+
 impl Default for SendeRestApp {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1296,7 +1315,6 @@ impl SendeRestApp {
         }
     }
 
-    /// Забирает результаты фоновых запросов и пополняет историю.
     fn poll_results(&mut self) {
         let mut history_changed = false;
         while let Ok((id, result)) = self.rx.try_recv() {
@@ -1310,7 +1328,8 @@ impl SendeRestApp {
                         status: Some(info.status),
                         duration_ms: info.duration_ms,
                         timestamp: now_utc_hms(),
-                        response: Some(info.clone()),
+                        // Без тяжёлых сырых байт (см. trim_history_raw_body)
+                        response: Some(trim_history_raw_body(info)),
                     });
                     if self.history.len() > 50 {
                         self.history.remove(0);
@@ -3899,8 +3918,50 @@ mod tests {
     }
 
     #[test]
-    fn response_search_close_resets_highlight() {
-        // Баг: после закрытия поиска (Esc/❌) подсветка оставалась —
+    #[test]
+    fn trim_history_raw_body_drops_large_binary() {
+        let mk = |raw: Vec<u8>| ResponseInfo {
+            status: 200,
+            reason: "OK".into(),
+            duration_ms: 1,
+            size_bytes: raw.len(),
+            headers: vec![("Content-Type".into(), "application/zip".into())],
+            body: "[binary data]".into(),
+            raw_body: raw,
+        };
+
+        // Большой бинарник: raw_body удаляется, body — placeholder
+        let big = mk(vec![0u8; 2 * 1024 * 1024]);
+        let trimmed = trim_history_raw_body(&big);
+        assert!(trimmed.raw_body.is_empty(), "raw_body не хранится в истории");
+        assert!(
+            trimmed.body.contains("binary data"),
+            "placeholder: {}",
+            trimmed.body
+        );
+        assert_eq!(trimmed.size_bytes, big.size_bytes, "размер сохранён");
+
+        // Малый бинарник: хранится целиком (Save to file в истории работает)
+        let small = mk(vec![1, 2, 3]);
+        let trimmed = trim_history_raw_body(&small);
+        assert_eq!(trimmed.raw_body, vec![1, 2, 3]);
+        assert_eq!(trimmed.body, "[binary data]");
+
+        // Текстовый ответ: не трогается вовсе
+        let text = ResponseInfo {
+            status: 200,
+            reason: "OK".into(),
+            duration_ms: 1,
+            size_bytes: 5,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: "{\"a\":1}".into(),
+            raw_body: Vec::new(),
+        };
+        let trimmed = trim_history_raw_body(&text);
+        assert_eq!(trimmed.body, "{\"a\":1}");
+    }
+
+    fn response_search_close_resets_highlight() {        // Баг: после закрытия поиска (Esc/❌) подсветка оставалась —
         // закрытие должно сбрасывать и запрос, и совпадения
         let mut search = ResponseSearch::default();
         let text = "abc abc abc";

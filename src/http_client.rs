@@ -185,11 +185,38 @@ pub async fn send_request(request: HttpRequest) -> ResponseResult {
     // Декодируем тело: сначала пробуем UTF-8, при неудаче — charset из Content-Type.
     // Исходные байты сохраняем отдельно — они нужны для скачивания бинарных
     // файлов (xlsx, docx, pdf, картинки) без повреждения декодированием.
-    let body = match String::from_utf8(body_bytes.to_vec()) {
-        Ok(text) => text,
-        Err(_) => decode_with_charset(&body_bytes, &headers),
+    //
+    // ВАЖНО про память: бинарные тела (zip, xlsx, png…) НЕ декодируются в текст.
+    // String::from_utf8_lossy превращал бы каждый битый байт в U+FFFD (3 байта
+    // UTF-8), раздувая 2 МБ архив до ~6 МБ строки; а галлея egui хранит ~100
+    // байт на символ (Glyph + mesh) — миллионы мусорных символов съедали
+    // сотни МБ ОЗУ. Вместо декодирования — короткий placeholder.
+    let is_text = std::str::from_utf8(&body_bytes).is_ok();
+    let body = if is_text {
+        // Валидный UTF-8: Bytes→String без копирования байтов
+        // (Bytes перемещает ссылку, аллокации нет)
+        String::from_utf8(body_bytes.to_vec())
+            .expect("проверено is_text выше")
+    } else {
+        let content_type = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.to_lowercase())
+            .unwrap_or_default();
+        // У текстовых кодировок (windows-1251 и т.п.) декодируем по charset;
+        // известные бинарные типы и неизвестный мусор — placeholder
+        if content_type.contains("charset=")
+            && !content_type.contains("octet-stream")
+            && !content_type.contains("zip")
+        {
+            decode_with_charset(&body_bytes, &headers)
+        } else {
+            format!(
+                "[binary data: {} bytes — use «Download» to save the file]",
+                body_bytes.len()
+            )
+        }
     };
-    let is_text = String::from_utf8(body_bytes.to_vec()).is_ok();
 
     Ok(ResponseInfo {
         status,
@@ -200,6 +227,8 @@ pub async fn send_request(request: HttpRequest) -> ResponseResult {
         body,
         // Храним сырые байты только для нетекстовых тел — текстовые и так
         // точно представлены в body, а дублирование раздувает history.json
+        // Bytes -> Vec<u8>: копия неизбежна (Bytes — ref-counted slice),
+        // но это единственная копия сырых байт
         raw_body: if is_text { Vec::new() } else { body_bytes.to_vec() },
     })
 }

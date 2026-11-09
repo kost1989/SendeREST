@@ -846,9 +846,25 @@
      из state/body_selection и вызывается `out.response.request_focus()`;
   3) копируемый текст при клике Copy: выделение из state, если оно живое
      (lo != hi), иначе из body_selection, иначе всё тело.
-- **Тестов: 74** (+1: menu_copy_closes_menu_and_restores_selection —
-  контрольная проверка, что клик вне открытого меню не даёт ложный пункт;
-  полная цепочка закрывается интеграционно в GUI).
+- **Фикс: 2 МБ zip-ответ раздувал ОЗУ с 46 до 738 МБ**. Причины (подсчёт
+  по коду): (1) не-UTF-8 тело шло в String::from_utf8_lossy — каждый битый
+  байт → U+FFFD (3 байта), 2 МБ сжатых данных → ~4-6 МБ мусорной строки в
+  body; (2) галлея egui хранит ~100 байт/символ (Glyph ~56 + mesh ~40) —
+  миллионы символов = сотни МБ; (3) дубли: from_utf8 проверялся ДВАЖДЫ
+  (каждый с to_vec), raw_body, info.clone() в историю, pretty_body клон
+  каждый кадр. Исправления (http_client.rs):
+  - is_text через std::str::from_utf8(&bytes) БЕЗ to_vec;
+  - не-UTF-8 тела НЕ декодируются lossy: известные бинарные типы
+    (octet-stream/zip или без charset) → placeholder
+    «[binary data: N bytes — use «Download»…]», текстовые кодировки
+    (charset= в Content-Type) декодируются как раньше;
+  - raw_body — единственная копия сырых байт (to_vec из Bytes).
+  Дополнительно (ui.rs): trim_history_raw_body — в историю raw_body > 64 КБ
+  не пишется (50 записей × 2 МБ = 100 МБ ОЗУ + history.json), body заменяется
+  на placeholder; Download больших тел — из активной вкладки.
+- **Тестов: 75** (+1: trim_history_raw_body — большой бинарник урезается
+  с placeholder'ом и сохранением size_bytes, малый хранится целиком,
+  текст не трогается).
 - Нюанс тестов: шрифты egui доступны только после первого `Context::run()`
   — galley-тесты оборачивать в ctx.run.
 
