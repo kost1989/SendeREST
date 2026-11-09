@@ -1,3 +1,11 @@
+// Windows: подсистема "windows" — не создавать консольное окно при запуске
+// (двойной клик по exe открывает GUI сразу). Атрибут действует только на
+// Windows-сборку; на Linux/macOS игнорируется. Для отладки stderr пишется
+// в терминал, если приложение запущено ИЗ терминала (WinMain наследует
+// стандартные хендлы), и теряется при запуске двойным кликом — это норма
+// для GUI-приложений (логи можно смотреть через DebugView или запуск из cmd).
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
 mod curl_parser;
 mod http_client;
 mod ui;
