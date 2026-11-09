@@ -108,6 +108,9 @@ package:deb:
     # (бывал баг: каталог icons создавался, а cp иконок отсутствовал —.deb без значка)
     - test -f pkg/usr/share/icons/hicolor/256x256/apps/sendrest.png
     - test -f pkg/usr/share/applications/sendrest.desktop
+    # Desktop-файл обязан ссылаться на иконку и иметь StartupWMClass (X11-таскбар)
+    - grep -q '^Icon=sendrest$' pkg/usr/share/applications/sendrest.desktop
+    - grep -q '^StartupWMClass=sendrest$' pkg/usr/share/applications/sendrest.desktop
     - dpkg-deb --build --root-owner-group pkg sendrest-linux-amd64.deb
     - mkdir -p artifacts/deb && mv sendrest-linux-amd64.deb artifacts/deb/
   artifacts:
