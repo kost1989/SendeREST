@@ -102,7 +102,12 @@ package:deb:
       Icon=sendrest
       Terminal=false
       Categories=Development;Network;
+      StartupWMClass=sendrest
       EOF
+    # Защита от регрессии: джоба падает, если иконки/desktop-файл не попали в пакет
+    # (бывал баг: каталог icons создавался, а cp иконок отсутствовал —.deb без значка)
+    - test -f pkg/usr/share/icons/hicolor/256x256/apps/sendrest.png
+    - test -f pkg/usr/share/applications/sendrest.desktop
     - dpkg-deb --build --root-owner-group pkg sendrest-linux-amd64.deb
     - mkdir -p artifacts/deb && mv sendrest-linux-amd64.deb artifacts/deb/
   artifacts:
