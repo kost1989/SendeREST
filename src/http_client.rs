@@ -18,7 +18,14 @@ pub struct ResponseInfo {
     pub duration_ms: u128,
     pub size_bytes: usize,
     pub headers: Vec<(String, String)>,
+    /// Тело как текст: UTF-8 либо декодированное по charset из Content-Type.
+    /// Для бинарных ответов (xlsx/docx/png…) содержит потерянные символы —
+    /// для скачивания файла использовать [`ResponseInfo::raw_body`].
     pub body: String,
+    /// Исходные байты тела ответа (без декодирования) — для сохранения
+    /// бинарных файлов без повреждений. Пустой = нет бинарных данных.
+    #[serde(default)]
+    pub raw_body: Vec<u8>,
 }
 
 /// Результат отправки запроса.
@@ -175,11 +182,14 @@ pub async fn send_request(request: HttpRequest) -> ResponseResult {
     let size_bytes = body_bytes.len();
     let duration_ms = start.elapsed().as_millis();
 
-    // Декодируем тело: сначала пробуем UTF-8, при неудаче — charset из Content-Type
+    // Декодируем тело: сначала пробуем UTF-8, при неудаче — charset из Content-Type.
+    // Исходные байты сохраняем отдельно — они нужны для скачивания бинарных
+    // файлов (xlsx, docx, pdf, картинки) без повреждения декодированием.
     let body = match String::from_utf8(body_bytes.to_vec()) {
         Ok(text) => text,
         Err(_) => decode_with_charset(&body_bytes, &headers),
     };
+    let is_text = String::from_utf8(body_bytes.to_vec()).is_ok();
 
     Ok(ResponseInfo {
         status,
@@ -188,6 +198,9 @@ pub async fn send_request(request: HttpRequest) -> ResponseResult {
         size_bytes,
         headers,
         body,
+        // Храним сырые байты только для нетекстовых тел — текстовые и так
+        // точно представлены в body, а дублирование раздувает history.json
+        raw_body: if is_text { Vec::new() } else { body_bytes.to_vec() },
     })
 }
 

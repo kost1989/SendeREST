@@ -25,6 +25,46 @@ struct KeyValueRow {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct KeyValueTable {
     rows: Vec<KeyValueRow>,
+    /// Фокус редактора Value каждой строки (состояние UI, не сохраняется):
+    /// поле в фокусе показывается многострочным, вне фокуса — однострочным.
+    #[serde(skip)]
+    value_editors: Vec<ValueEditorState>,
+    /// Диагностика (проба, только в тестах): rect редактора Value первой
+    /// строки и верх второй строки в текущем кадре.
+    #[cfg(test)]
+    #[serde(skip)]
+    probe: TableProbe,
+}
+
+/// Проба rect'ов первой и второй строки таблицы (только тесты).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+struct TableProbe {
+    value_top: f32,
+    value_bottom: f32,
+    next_row_top: f32,
+}
+
+/// Состояние редактора Value строки таблицы (только для UI).
+#[derive(Debug, Clone, Copy, Default)]
+struct ValueEditorState {
+    focused_last_frame: bool,
+}
+
+/// Оценка высоты многострочного редактора Value по объёму текста:
+/// переносы строк плюс приблизительный перенос длинных строк по ширине
+/// поля (моноширинный шрифт), до 8 строк.
+fn multiline_editor_height(ui: &egui::Ui, text: &str, width: f32) -> f32 {
+    let font_h = ui.text_style_height(&egui::TextStyle::Monospace);
+    let line_h = font_h + ui.spacing().item_spacing.y;
+    let char_w = 0.6 * font_h;
+    let chars_per_line = ((width - 14.0) / char_w).max(10.0).floor();
+    let lines: f32 = text
+        .lines()
+        .map(|l| (l.chars().count() as f32 / chars_per_line).ceil())
+        .sum::<f32>()
+        .max(1.0);
+    (lines.min(8.0) * line_h + 12.0).max(22.0)
 }
 
 impl KeyValueTable {
@@ -39,6 +79,9 @@ impl KeyValueTable {
                     description: String::new(),
                 })
                 .collect(),
+            value_editors: Vec::new(),
+            #[cfg(test)]
+            probe: Default::default(),
         }
     }
 
@@ -51,9 +94,29 @@ impl KeyValueTable {
     }
 
     /// Рисует таблицу с колонками Key / Value / Description.
+    ///
+    /// Компоновка РУЧНАЯ (вертикальный поток горизонтальных рядов), а не
+    /// egui Grid: Grid центрирует ячейки по вертикали (LEFT_CENTER, не
+    /// настраивается) и хранит высоты строк прошлого кадра — при
+    /// многострочном Value соседние поля «сползают» в середину строки,
+    /// а следующие строки перекрывают редактор. Ручной поток этого не
+    /// допускает: каждая строка — `ui.horizontal`, следующий ряд начинается
+    /// строго после самой высокой ячейки предыдущего.
     fn show(&mut self, ui: &mut egui::Ui, table_id: &str) {
         let mut remove: Option<usize> = None;
         let width = ui.available_width();
+
+        // Ширины колонок ( те же пропорции, что раньше в Grid)
+        let w_key = width * 0.25;
+        let w_value = width * 0.35;
+        let w_desc = width * 0.28;
+
+        // Синхронизируем UI-состояние редакторов с числом строк
+        // (добавление/удаление строк вне цикла отрисовки)
+        self.value_editors.truncate(self.rows.len());
+        let n = self.value_editors.len();
+        self.value_editors
+            .extend(std::iter::repeat_n(ValueEditorState::default(), self.rows.len() - n));
 
         // Фиксированная высота области таблицы, чтобы панель Response
         // всегда оставалась видимой (иначе ScrollArea забирает всё окно)
@@ -61,48 +124,113 @@ impl KeyValueTable {
             .id_salt(format!("scroll_{table_id}"))
             .max_height(150.0)
             .show(ui, |ui| {
-                egui::Grid::new(format!("grid_{table_id}"))
-                    .num_columns(5)
-                    .min_col_width(50.0)
-                    .striped(true)
-                    .show(ui, |ui| {
-                        // Заголовки колонок, как в Postman
-                        ui.strong("Key");
-                        ui.strong("Value");
-                        ui.strong("Description");
-                        ui.strong("");
-                        ui.strong("");
-                        ui.end_row();
+                // Заголовки колонок, как в Postman
+                ui.horizontal(|ui| {
+                    ui.set_min_width(width);
+                    ui.add_sized(
+                        [w_key, 18.0],
+                        egui::Label::new(RichText::new("Key").strong()),
+                    );
+                    ui.add_sized(
+                        [w_value, 18.0],
+                        egui::Label::new(RichText::new("Value").strong()),
+                    );
+                    ui.add_sized(
+                        [w_desc, 18.0],
+                        egui::Label::new(RichText::new("Description").strong()),
+                    );
+                    ui.strong("");
+                    ui.strong("");
+                });
+                ui.separator();
 
-                        for i in 0..self.rows.len() {
-                            let row_monospace = |ui: &mut egui::Ui, text: &mut String, hint: &str, w: f32| {
+                for i in 0..self.rows.len() {
+                    // Value: однострочное поле той же ширины, что у всех;
+                    // когда редактор в фокусе — тот же TextEdit показывается
+                    // многострочным (высота по числу строк текста), поэтому
+                    // длинное значение видно целиком; после ухода фокуса
+                    // (клик в другое место) поле снова однострочное
+                    let value_focused = self.value_editors[i].focused_last_frame;
+                    let editor_h = if value_focused {
+                        multiline_editor_height(ui, &self.rows[i].value, w_value)
+                    } else {
+                        22.0
+                    };
+
+                    let row_bg = if i % 2 == 1 {
+                        Some(ui.visuals().faint_bg_color)
+                    } else {
+                        None
+                    };
+
+                    egui::Frame::default()
+                        .fill(row_bg.unwrap_or(Color32::TRANSPARENT))
+                        .inner_margin(egui::Margin::symmetric(0, 2))
+                        .show(ui, |ui| {
+                            ui.set_min_width(width);
+                            ui.horizontal(|ui| {
+                                ui.set_min_width(width);
+
+                                // Ячейка Key
                                 ui.add_sized(
-                                    [w, 22.0],
-                                    TextEdit::singleline(text)
-                                        .hint_text(hint)
+                                    [w_key, 22.0],
+                                    TextEdit::singleline(&mut self.rows[i].key)
+                                        .hint_text("Key")
                                         .font(egui::TextStyle::Monospace),
-                                )
-                            };
+                                );
 
-                            row_monospace(ui, &mut self.rows[i].key, "Key", width * 0.25);
-                            row_monospace(ui, &mut self.rows[i].value, "Value", width * 0.35);
-                            row_monospace(
-                                ui,
-                                &mut self.rows[i].description,
-                                "Description",
-                                width * 0.28,
-                            );
-                            ui.checkbox(&mut self.rows[i].enabled, "");
-                            if ui
-                                .button("🗑")
-                                .on_hover_text("Delete row")
-                                .clicked()
-                            {
-                                remove = Some(i);
-                            }
-                            ui.end_row();
-                        }
-                    });
+                                // Ячейка Value (одно- или многострочное)
+                                let editor = if value_focused {
+                                    ui.add_sized(
+                                        [w_value, editor_h],
+                                        TextEdit::multiline(&mut self.rows[i].value)
+                                            .hint_text("Value")
+                                            .font(egui::TextStyle::Monospace)
+                                            .desired_width(w_value),
+                                    )
+                                } else {
+                                    ui.add_sized(
+                                        [w_value, 22.0],
+                                        TextEdit::singleline(&mut self.rows[i].value)
+                                            .hint_text("Value")
+                                            .font(egui::TextStyle::Monospace),
+                                    )
+                                };
+
+                                // Запоминаем фокус редактора Value этой строки:
+                                // он определяет вид поля в следующем кадре
+                                // (авторасширение при редактировании)
+                                self.value_editors[i].focused_last_frame = editor.has_focus();
+                                #[cfg(test)]
+                                if i == 0 {
+                                    self.probe.value_top = editor.rect.top();
+                                    self.probe.value_bottom = editor.rect.bottom();
+                                }
+                                // Ячейка Description
+                                ui.add_sized(
+                                    [w_desc, 22.0],
+                                    TextEdit::singleline(&mut self.rows[i].description)
+                                        .hint_text("Description")
+                                        .font(egui::TextStyle::Monospace),
+                                );
+
+                                ui.checkbox(&mut self.rows[i].enabled, "");
+                                if ui
+                                    .button("🗑")
+                                    .on_hover_text("Delete row")
+                                    .clicked()
+                                {
+                                    remove = Some(i);
+                                }
+                            });
+                        });
+
+                    // Диагностика: верх следующего ряда после первой строки
+                    #[cfg(test)]
+                    if i == 0 {
+                        self.probe.next_row_top = ui.cursor().top();
+                    }
+                }
 
                 if ui
                     .button("✚ Add row")
@@ -150,6 +278,8 @@ struct RequestSession {
     id: u64,
     title: String,
     method: String,
+    /// Базовый URL без query string — параметры живут в таблице `params`
+    /// и приклеиваются к URL при отправке/копировании curl/показе.
     url: String,
     params: KeyValueTable,
     headers: KeyValueTable,
@@ -163,6 +293,15 @@ struct RequestSession {
     response_tab: ResponseTab,
     response: Option<ResponseResult>,
     in_flight: bool,
+
+    /// Адресная строка в режиме редактирования (состояние UI, не
+    /// сохраняется): пока поле в фокусе, в нём черновик `url_draft`,
+    /// вне фокуса — канонический полный URL (`full_url`).
+    #[serde(skip)]
+    url_editing: bool,
+    /// Черновик адресной строки во время редактирования.
+    #[serde(skip)]
+    url_draft: String,
 }
 
 impl RequestSession {
@@ -183,7 +322,42 @@ impl RequestSession {
             response_tab: ResponseTab::Body,
             response: None,
             in_flight: false,
+            url_editing: false,
+            url_draft: String::new(),
         }
+    }
+
+    /// Полный URL вкладки: база + query string из включённых параметров
+    /// таблицы Params (для адресной строки, истории, копирования).
+    fn full_url(&self) -> String {
+        let params = self.params.active_pairs();
+        if params.is_empty() {
+            return self.url.clone();
+        }
+        let query: String = params
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        format!(
+            "{}{}{}",
+            self.url,
+            if self.url.contains('?') { "&" } else { "?" },
+            query
+        )
+    }
+
+    /// Раскладывает URL адресной строки: база — в `url`, параметры после
+    /// «?» — в таблицу Params (существующие ключи обновляются, описание
+    /// сохраняется, новые добавляются, исчезнувшие удаляются).
+    fn apply_url_draft(&mut self) {
+        let draft = std::mem::take(&mut self.url_draft);
+        let (base, params) = split_url_query(draft.trim());
+        self.url = base;
+        if !params.is_empty() {
+            merge_url_params(&mut self.params, params);
+        }
+        self.title = tab_title(&self.url);
     }
 
     /// Применяет результат импорта curl к вкладке.
@@ -236,22 +410,8 @@ impl RequestSession {
             return Err("URL must start with http:// or https://".to_string());
         }
 
-        // Склеиваем URL с параметрами
-        let mut full_url = url;
-        let params = self.params.active_pairs();
-        if !params.is_empty() {
-            let query: String = params
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("&");
-            full_url = format!(
-                "{}{}{}",
-                full_url,
-                if full_url.contains('?') { "&" } else { "?" },
-                query
-            );
-        }
+        // Параметры из таблицы Params приклеиваются к URL
+        let full_url = self.full_url();
 
         let body = if self.body_enabled && !self.body.trim().is_empty() {
             Some(self.body.clone())
@@ -428,6 +588,8 @@ impl SavedRequest {
             response_tab: ResponseTab::Body,
             response: None,
             in_flight: false,
+            url_editing: false,
+            url_draft: String::new(),
         }
     }
 }
@@ -663,6 +825,70 @@ fn save_response_to_file(entry: &HistoryEntry, info: &ResponseInfo) -> Result<St
     save_response_to_file_in(&dir, entry, info)
 }
 
+/// Расширение файла по Content-Type ответа (для скачивания/сохранения).
+/// Внимание на порядок: Office-типы содержат «xml» в имени
+/// (spreadsheetml, wordprocessingml), поэтому проверяются ДО xml.
+fn extension_by_content_type(content_type: &str) -> &'static str {
+    let ct = content_type.to_lowercase();
+    if ct.contains("json") {
+        "json"
+    } else if ct.contains("wordprocessingml") || ct.contains("msword") {
+        // docx / doc (OOXML и старый binary Word)
+        "docx"
+    } else if ct.contains("spreadsheetml") || ct.contains("ms-excel") {
+        // xlsx / xls (OOXML и старый binary Excel)
+        "xlsx"
+    } else if ct.contains("presentationml") || ct.contains("ms-powerpoint") {
+        "pptx"
+    } else if ct.contains("html") {
+        "html"
+    } else if ct.contains("xml") {
+        "xml"
+    } else if ct.contains("text/plain") {
+        "txt"
+    } else if ct.contains("csv") {
+        "csv"
+    } else if ct.contains("pdf") {
+        "pdf"
+    } else if ct.contains("zip") {
+        "zip"
+    } else if ct.contains("gzip") {
+        "gz"
+    } else if ct.contains("octet-stream") {
+        "bin"
+    } else if ct.contains("png") {
+        "png"
+    } else if ct.contains("jpeg") || ct.contains("jpg") {
+        "jpg"
+    } else if ct.contains("gif") {
+        "gif"
+    } else if ct.contains("svg") {
+        "svg"
+    } else if ct.contains("webp") {
+        "webp"
+    } else if ct.contains("webm") {
+        "webm"
+    } else if ct.contains("mp4") {
+        "mp4"
+    } else if ct.contains("mpeg") {
+        "mp3"
+    } else if ct.contains("wav") {
+        "wav"
+    } else {
+        "bin"
+    }
+}
+
+/// Тело ответа для сохранения: сырые байты для бинарных ответов (xlsx, docx,
+/// pdf, картинки — сохраняются без повреждений), текст — как есть.
+fn response_save_bytes(info: &ResponseInfo) -> Vec<u8> {
+    if info.raw_body.is_empty() {
+        info.body.clone().into_bytes()
+    } else {
+        info.raw_body.clone()
+    }
+}
+
 /// Сохраняет тело ответа в указанный каталог; возвращает полный путь.
 fn save_response_to_file_in(
     dir: &PathBuf,
@@ -676,25 +902,7 @@ fn save_response_to_file_in(
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         .map(|(_, v)| v.to_lowercase())
         .unwrap_or_default();
-    let ext = if content_type.contains("json") {
-        "json"
-    } else if content_type.contains("html") {
-        "html"
-    } else if content_type.contains("xml") {
-        "xml"
-    } else if content_type.contains("text/plain") {
-        "txt"
-    } else if content_type.contains("pdf") {
-        "pdf"
-    } else if content_type.contains("png") {
-        "png"
-    } else if content_type.contains("jpeg") || content_type.contains("jpg") {
-        "jpg"
-    } else if content_type.contains("gif") {
-        "gif"
-    } else {
-        "bin"
-    };
+    let ext = extension_by_content_type(&content_type);
 
     // Домен из URL для имени файла
     let host = reqwest::Url::parse(&entry.url)
@@ -721,7 +929,7 @@ fn save_response_to_file_in(
     );
     let path = dir.join(&filename);
 
-    std::fs::write(&path, &info.body)
+    std::fs::write(&path, response_save_bytes(info))
         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     Ok(path.display().to_string())
 }
@@ -1018,7 +1226,8 @@ impl SendeRestApp {
                 if let Ok(info) = &result {
                     self.history.push(HistoryEntry {
                         method: session.method.clone(),
-                        url: session.url.clone(),
+                        // Полный URL: база + параметры из таблицы Params
+                        url: session.full_url(),
                         status: Some(info.status),
                         duration_ms: info.duration_ms,
                         timestamp: now_utc_hms(),
@@ -1131,7 +1340,8 @@ impl SendeRestApp {
                 ui.horizontal(|ui| {
                     for (i, session) in self.sessions.iter_mut().enumerate() {
                         let label = format!("{} {}", &session.method, &session.title);
-                        let url = session.url.clone();
+                        // Полный URL (база + Params) — в тултипе вкладки
+                        let url = session.full_url();
                         let selected = i == self.active;
                         let fill = if selected {
                             ui.visuals().widgets.active.bg_fill
@@ -1155,7 +1365,11 @@ impl SendeRestApp {
                                             )
                                             .sense(egui::Sense::click()),
                                         )
-                                        .on_hover_text(&url);
+                                        .on_hover_text(&url)
+                                        // Кликабельная Label по умолчанию показывает
+                                        // текстовый курсор ввода — вкладке положен
+                                        // обычный указатель мыши
+                                        .on_hover_cursor(egui::CursorIcon::Default);
                                     let cross = ui
                                         .add(
                                             egui::Label::new(
@@ -1244,9 +1458,10 @@ impl SendeRestApp {
             return;
         };
 
-            let (send_clicked, url_submitted) = {
+            let (send_clicked, url_submitted, copy_curl_clicked) = {
                 let mut send_clicked = false;
                 let mut url_submitted = false;
+                let mut copy_curl_clicked = false;
                 ui.horizontal(|ui| {
                     // Единая высота всех элементов строки запроса:
                     // высота кнопки комбобокса определяется interact_size.y
@@ -1293,22 +1508,69 @@ impl SendeRestApp {
                         self.collection_name_focus_request = true;
                     }
 
-                    // Адресная строка занимает всё оставшееся место
-                    let url_edit = ui.add_sized(
-                        [ui.available_width(), row_height],
-                        TextEdit::singleline(&mut session.url)
-                            .hint_text("https://api.example.com/endpoint")
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    url_submitted =
+                    // Копирование curl текущей вкладки (аналог «</> Code» в Postman)
+                    copy_curl_clicked = ui
+                        .button("📋 curl")
+                        .on_hover_text("Copy the current request as a curl command to clipboard")
+                        .clicked();
+
+                    // Адресная строка занимает всё оставшееся место.
+                    // Вне редактирования показывает ПОЛНЫЙ URL — базу плюс
+                    // все параметры из таблицы Params после «?» (временная
+                    // строка, session.url хранит ТОЛЬКО базу, иначе параметры
+                    // приклеятся повторно); при фокусе правится черновик,
+                    // после ухода фокуса он раскладывается обратно: база — в
+                    // session.url, параметры — в таблицу Params
+                    let editing = session.url_editing;
+                    let url_edit = if editing {
+                        ui.add_sized(
+                            [ui.available_width(), row_height],
+                            TextEdit::singleline(&mut session.url_draft)
+                                .hint_text("https://api.example.com/endpoint")
+                                .font(egui::TextStyle::Monospace),
+                        )
+                    } else {
+                        let mut display = session.full_url();
+                        let response = ui.add_sized(
+                            [ui.available_width(), row_height],
+                            TextEdit::singleline(&mut display)
+                                .hint_text("https://api.example.com/endpoint")
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        if response.gained_focus() {
+                            // Начало редактирования: черновик — текущий текст
+                            // поля (полный URL), далее правится только черновик
+                            session.url_editing = true;
+                            session.url_draft = display;
+                        }
+                        response
+                    };
+
+                    let submitted =
                         url_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if session.url_editing && url_edit.lost_focus() {
+                        // Конец редактирования: раскладываем черновик
+                        session.url_editing = false;
+                        session.apply_url_draft();
+                    }
+                    url_submitted = submitted;
                 });
-                (send_clicked, url_submitted)
+                (send_clicked, url_submitted, copy_curl_clicked)
             };
 
             let should_send = (send_clicked || url_submitted) && !session.in_flight;
             if should_send {
                 spawn_send(session, &self.tx);
+            }
+
+            // Копирование curl: после borrow-секции, чтобы не конфликтовать
+            if copy_curl_clicked {
+                let curl = session_to_curl(session);
+                self.copy_failed = !copy_to_clipboard(&curl);
+                self.copied_at = Some(Instant::now());
+                if self.copy_failed {
+                    eprintln!("[SendeREST] failed to copy curl command to clipboard");
+                }
             }
 
         ui.add_space(6.0);
@@ -1406,8 +1668,9 @@ impl SendeRestApp {
                     .map(|t| t.elapsed().as_secs_f32() < 2.0)
                     .unwrap_or(false);
 
-                let copy_clicked = {
+                let (copy_clicked, download_clicked) = {
                     let mut copy_clicked = false;
+                    let mut download_clicked = false;
                     ui.horizontal(|ui| {
                         ui.colored_label(
                             Self::status_color(info.status),
@@ -1423,19 +1686,46 @@ impl SendeRestApp {
                             .on_hover_text("Copy response body to clipboard")
                             .clicked();
 
+                        // Скачивание тела ответа в файл (xlsx, docx, pdf и т.д.)
+                        download_clicked = ui
+                            .button("💾 Download")
+                            .on_hover_text("Save response body to Downloads (binary files like xlsx/docx are saved without corruption)")
+                            .clicked();
+
                         if self.copy_failed {
                             ui.colored_label(Color32::from_rgb(244, 67, 54), "Copy failed ❌");
                         } else if copied_recently {
                             ui.colored_label(Color32::from_rgb(76, 175, 80), "Copied ✔");
                         }
+                        if let Some(msg) = &self.saved_response_info {
+                            ui.weak(RichText::new(truncate(msg, 64)).color(Color32::LIGHT_GRAY));
+                        }
                     });
-                    copy_clicked
+                    (copy_clicked, download_clicked)
                 };
 
                 if copy_clicked {
                     let ok = copy_to_clipboard(&info.body);
                     self.copy_failed = !ok;
                     self.copied_at = Some(Instant::now());
+                }
+
+                if download_clicked {
+                    // Полный URL (база + Params) — в записи для имени файла
+                    let url = session.full_url();
+                    let method = session.method.clone();
+                    let entry = HistoryEntry {
+                        method,
+                        url,
+                        status: Some(info.status),
+                        duration_ms: info.duration_ms,
+                        timestamp: now_utc_hms(),
+                        response: Some(info.clone()),
+                    };
+                    self.saved_response_info = Some(match save_response_to_file(&entry, info) {
+                        Ok(path) => path,
+                        Err(e) => format!("Error: {e}"),
+                    });
                 }
 
                 ui.add_space(4.0);
@@ -2580,6 +2870,74 @@ fn split_url_query(url: &str) -> (String, Vec<(String, String)>) {
     }
 }
 
+/// Экранирование аргумента для shell (одинарные кавычки безопасны для
+/// bash/zsh/cmd-подобных оболочек POSIX; для cmd.exe-стиля кавычек curl
+/// обычно копируют для *nix-среды, как это делает Postman в Code snippet).
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Обновляет таблицу Params параметрами из query string URL: существующие
+/// строки с тем же ключом получают новое значение (описание сохраняется),
+/// новые добавляются в конец, исчезающие удаляются.
+fn merge_url_params(table: &mut KeyValueTable, params: Vec<(String, String)>) {
+    let mut merged: Vec<KeyValueRow> = Vec::with_capacity(params.len());
+    for (key, value) in params {
+        if let Some(existing) = table
+            .rows
+            .iter_mut()
+            .find(|r| r.key == key && !merged.iter().any(|m| m.key == key))
+        {
+            existing.value = value;
+            merged.push(existing.clone());
+        } else {
+            merged.push(KeyValueRow {
+                enabled: true,
+                key,
+                value,
+                description: String::new(),
+            });
+        }
+    }
+    table.rows = merged;
+}
+
+/// Собирает из вкладки команду curl (аналог «</> Code» в Postman).
+/// Использует build_request — параметр Params попадёт в URL, отключённые
+/// строки таблиц и Description в команду не попадут.
+fn session_to_curl(session: &RequestSession) -> String {
+    let Ok(request) = session.build_request() else {
+        return String::new();
+    };
+
+    let mut parts: Vec<String> = vec!["curl".to_string()];
+
+    // -X нужен всегда при не-GET методе; при GET с телом тоже — иначе
+    // curl -d сам переключит метод на POST
+    if request.method != "GET" || request.body.is_some() {
+        parts.push("-X".to_string());
+        parts.push(request.method.clone());
+    }
+
+    for (key, value) in &request.headers {
+        parts.push("-H".to_string());
+        parts.push(shell_quote(&format!("{key}: {value}")));
+    }
+
+    if let Some((user, pass)) = &request.basic_auth {
+        parts.push("-u".to_string());
+        parts.push(shell_quote(&format!("{user}:{pass}")));
+    }
+
+    if let Some(body) = &request.body {
+        parts.push("--data".to_string());
+        parts.push(shell_quote(body));
+    }
+
+    parts.push(shell_quote(&request.url));
+    parts.join(" ")
+}
+
 impl eframe::App for SendeRestApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_results();
@@ -2639,6 +2997,252 @@ mod tests {
         let (base, params) = split_url_query("https://example.com/api");
         assert_eq!(base, "https://example.com/api");
         assert!(params.is_empty());
+    }
+
+    #[test]
+    fn full_url_appends_params_from_table() {
+        let mut session = RequestSession::new(1);
+        session.url = "https://api.example.com/users".into();
+        assert_eq!(session.full_url(), "https://api.example.com/users");
+
+        session.params = KeyValueTable::from_pairs(vec![
+            ("page".into(), "2".into()),
+            ("size".into(), "10".into()),
+        ]);
+        assert_eq!(
+            session.full_url(),
+            "https://api.example.com/users?page=2&size=10"
+        );
+
+        // Отключённые параметры не попадают в URL
+        session.params.rows[1].enabled = false;
+        assert_eq!(session.full_url(), "https://api.example.com/users?page=2");
+    }
+
+    #[test]
+    fn full_url_appends_to_existing_query() {
+        // База уже содержит «?» (например, после ручной правки) —
+        // параметры приклеиваются через «&»
+        let mut session = RequestSession::new(1);
+        session.url = "https://api.example.com/users?limit=5".into();
+        session.params = KeyValueTable::from_pairs(vec![("page".into(), "2".into())]);
+        assert_eq!(
+            session.full_url(),
+            "https://api.example.com/users?limit=5&page=2"
+        );
+    }
+
+    #[test]
+    fn apply_url_draft_splits_base_and_params() {
+        let mut session = RequestSession::new(1);
+        session.params = KeyValueTable::from_pairs(vec![("old".into(), "1".into())]);
+        session.params.rows[0].description = "старое описание".into();
+
+        session.url_draft = "https://api.example.com/users?page=2&new=x".into();
+        session.apply_url_draft();
+
+        assert_eq!(session.url, "https://api.example.com/users");
+        // old исчез из URL — удаляется; page/new — добавлены
+        let pairs = session.params.active_pairs();
+        assert_eq!(
+            pairs,
+            vec![
+                ("page".to_string(), "2".to_string()),
+                ("new".to_string(), "x".to_string())
+            ]
+        );
+        assert_eq!(session.title, "api.example.com");
+    }
+
+    #[test]
+    fn apply_url_draft_keeps_description_of_existing_param() {
+        let mut session = RequestSession::new(1);
+        session.params = KeyValueTable::from_pairs(vec![("page".into(), "1".into())]);
+        session.params.rows[0].description = "Номер страницы".into();
+
+        session.url_draft = "https://api.example.com/users?page=7".into();
+        session.apply_url_draft();
+
+        let pairs = session.params.active_pairs();
+        assert_eq!(pairs, vec![("page".to_string(), "7".to_string())]);
+        assert_eq!(session.params.rows[0].description, "Номер страницы");
+    }
+
+    #[test]
+    fn apply_url_draft_without_query_leaves_params() {
+        // URL без «?» — параметры таблицы не трогаются
+        let mut session = RequestSession::new(1);
+        session.params = KeyValueTable::from_pairs(vec![("keep".into(), "1".into())]);
+
+        session.url_draft = "https://api.example.com/users".into();
+        session.apply_url_draft();
+
+        assert_eq!(session.url, "https://api.example.com/users");
+        assert_eq!(
+            session.params.active_pairs(),
+            vec![("keep".to_string(), "1".to_string())]
+        );
+    }
+
+    #[test]
+    fn build_request_uses_full_url_with_params() {
+        let mut session = RequestSession::new(1);
+        session.url = "https://api.example.com/users".into();
+        session.params = KeyValueTable::from_pairs(vec![("page".into(), "2".into())]);
+
+        let request = session.build_request().unwrap();
+        assert_eq!(request.url, "https://api.example.com/users?page=2");
+    }
+
+    #[test]
+    fn merge_url_params_updates_adds_removes() {
+        let mut table = KeyValueTable::from_pairs(vec![
+            ("page".into(), "1".into()),
+            ("size".into(), "10".into()),
+        ]);
+        table.rows[0].description = "Номер страницы".into();
+
+        // page обновляется (описание сохраняется), filter добавляется,
+        // size отсутствует в URL — удаляется
+        merge_url_params(
+            &mut table,
+            vec![
+                ("page".to_string(), "2".to_string()),
+                ("filter".to_string(), "active".to_string()),
+            ],
+        );
+
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[0].key, "page");
+        assert_eq!(table.rows[0].value, "2");
+        assert_eq!(table.rows[0].description, "Номер страницы");
+        assert_eq!(table.rows[1].key, "filter");
+        assert_eq!(table.rows[1].value, "active");
+        assert!(table.rows.iter().all(|r| r.enabled));
+    }
+
+    #[test]
+    fn merge_url_params_without_key_value() {
+        // Параметр без «=» — значение пустое
+        let mut table = KeyValueTable::default();
+        merge_url_params(&mut table, vec![("flag".to_string(), String::new())]);
+        assert_eq!(table.rows[0].key, "flag");
+        assert_eq!(table.rows[0].value, "");
+    }
+
+    #[test]
+    fn to_curl_includes_method_headers_body_params() {
+        let mut session = RequestSession::new(1);
+        session.method = "POST".into();
+        session.url = "https://api.example.com/users".into();
+        session.params = KeyValueTable::from_pairs(vec![("page".into(), "2".into())]);
+        session.headers = KeyValueTable::from_pairs(vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("X-Disabled".into(), "nope".into()),
+        ]);
+        session.headers.rows[1].enabled = false;
+        session.body = "{\"name\":\"O'Brien\"}".into();
+        session.body_enabled = true;
+        session.auth_user = "user".into();
+        session.auth_pass = "pass".into();
+        session.auth_enabled = true;
+
+        let curl = session_to_curl(&session);
+        assert!(curl.starts_with("curl -X POST "), "{curl}");
+        // Params попадают в URL как query string
+        assert!(curl.contains("https://api.example.com/users?page=2"), "{curl}");
+        assert!(curl.contains("-H 'Content-Type: application/json'"), "{curl}");
+        // Отключённые строки не попадают
+        assert!(!curl.contains("X-Disabled"), "{curl}");
+        assert!(curl.contains("-u 'user:pass'"), "{curl}");
+        // Кавычка в теле экранируется по правилам shell
+        assert!(curl.contains(r#"'{"name":"O'\''Brien"}'"#), "{curl}");
+    }
+
+    #[test]
+    fn to_curl_get_without_body_has_no_x() {
+        let mut session = RequestSession::new(1);
+        session.method = "GET".into();
+        session.url = "https://api.example.com".into();
+        let curl = session_to_curl(&session);
+        assert_eq!(curl, "curl 'https://api.example.com'");
+    }
+
+    #[test]
+    fn to_curl_empty_url_is_empty() {
+        let session = RequestSession::new(1);
+        assert_eq!(session_to_curl(&session), "");
+    }
+
+    #[test]
+    fn extension_by_content_type_office_files() {
+        assert_eq!(
+            extension_by_content_type(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
+            "xlsx"
+        );
+        assert_eq!(
+            extension_by_content_type(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            ),
+            "docx"
+        );
+        assert_eq!(
+            extension_by_content_type("application/vnd.ms-excel"),
+            "xlsx"
+        );
+        assert_eq!(
+            extension_by_content_type("application/msword"),
+            "docx"
+        );
+        assert_eq!(
+            extension_by_content_type("application/vnd.ms-powerpoint"),
+            "pptx"
+        );
+        assert_eq!(extension_by_content_type("application/zip"), "zip");
+        assert_eq!(extension_by_content_type("text/csv"), "csv");
+        assert_eq!(extension_by_content_type("application/octet-stream"), "bin");
+    }
+
+    #[test]
+    fn download_saves_binary_response_intact() {
+        // xlsx — это zip-архив; сырые байты должны записаться без искажений
+        let entry = HistoryEntry {
+            method: "GET".into(),
+            url: "https://api.example.com/report".into(),
+            status: Some(200),
+            duration_ms: 10,
+            timestamp: "10:20:30".into(),
+            response: None,
+        };
+        // Данные, не являющиеся валидным UTF-8 (сигнатура PK + байты >= 0x80)
+        let raw: Vec<u8> = vec![0x50, 0x4B, 0x03, 0x04, 0xFF, 0xFE, 0x80, 0x9D];
+        let info = ResponseInfo {
+            status: 200,
+            reason: "OK".into(),
+            duration_ms: 10,
+            size_bytes: raw.len(),
+            headers: vec![(
+                "Content-Type".into(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into(),
+            )],
+            // Декодированный текст с потерянными символами — при сохранении
+            // должен использоваться raw_body
+            body: String::from_utf8_lossy(&raw).into_owned(),
+            raw_body: raw.clone(),
+        };
+
+        let dir = std::env::temp_dir().join(format!("senderest_xlsx_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let result =
+            save_response_to_file_in(&dir, &entry, &info).expect("сохранение должно пройти");
+        assert!(result.ends_with(".xlsx"), "имя файла: {result}");
+        let written = std::fs::read(&result).unwrap();
+        assert_eq!(written, raw, "байты должны сохраниться без изменений");
+        std::fs::remove_file(&result).ok();
+        std::fs::remove_dir(&dir).ok();
     }
 
     #[test]
@@ -2869,6 +3473,7 @@ mod tests {
                     ("content-type".into(), "application/json".into()),
                 ],
                 body: "{\"hello\":\"world\"}".into(),
+                raw_body: Vec::new(),
             }),
         };
         write_json_file(&path, &vec![entry.clone()]).expect("запись должна пройти");
@@ -2902,6 +3507,7 @@ mod tests {
             size_bytes: 2,
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: "{}".into(),
+            raw_body: Vec::new(),
         };
 
         let dir = std::env::temp_dir().join(format!("senderest_dl_{}", std::process::id()));
@@ -2935,6 +3541,7 @@ mod tests {
             size_bytes: body.len(),
             headers: vec![("Content-Type".into(), ct.into())],
             body: body.into(),
+            raw_body: Vec::new(),
         };
         let dir = std::env::temp_dir().join(format!("senderest_dl2_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3290,6 +3897,101 @@ mod tests {
 }
 
 #[cfg(test)]
+mod grid_cell_probe_tests {
+    use super::*;
+
+    /// Проба позиционирования ячеек Grid: с обвязкой top_cell все ячейки
+    /// строки должны начинаться от ОДНОЙ верхней границы (прижаты к верху),
+    /// даже когда Value-ячейка многострочная и высокая. Два кадра — Grid
+    /// в первый кадр делает sizing pass.
+    #[test]
+    fn grid_cells_top_aligned_with_tall_value_editor() {
+        let ctx = egui::Context::default();
+        let mut table = KeyValueTable::default();
+        table.rows.push(KeyValueRow {
+            enabled: true,
+            key: "Authorization".into(),
+            value: "line1\nline2\nline3".into(),
+            description: String::new(),
+        });
+        table.rows.push(KeyValueRow {
+            enabled: true,
+            key: "X-Second".into(),
+            value: "second".into(),
+            description: String::new(),
+        });
+        table.value_editors = vec![
+            ValueEditorState {
+                focused_last_frame: true,
+                ..Default::default()
+            },
+            ValueEditorState::default(),
+        ];
+
+        let mut snapshots = Vec::new();
+
+        for frame in 0..3 {
+            // Флаг «в фокусе» принудительно восстанавливается перед каждым
+            // кадром: в headless-режиме реального фокуса нет, а мы моделируем
+            // устойчивое состояние «редактор развёрнут»
+            table.value_editors[0].focused_last_frame = true;
+
+            let raw = egui::RawInput::default();
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    table.show(ui, "probe");
+                });
+            });
+            let p = table.probe;
+            let overlap = p.value_bottom - p.next_row_top;
+            snapshots.push(format!(
+                "frame{frame}: val_top={:.1} val_bottom={:.1} next_row_top={:.1} overlap={:.1}",
+                p.value_top, p.value_bottom, p.next_row_top, overlap
+            ));
+        }
+
+        for s in &snapshots {
+            eprintln!("[GRID-PROBE] {s}");
+        }
+        let last = snapshots.last().unwrap();
+        let overlap: f32 = last
+            .split("overlap=")
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            overlap <= 0.5,
+            "вторая строка перекрывает редактор Value: {last}"
+        );
+        // Редактор действительно многострочный (выше однострочных 22+12 px)
+        let bottom: f32 = last
+            .split("val_bottom=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let top: f32 = last
+            .split("val_top=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            bottom - top > 40.0,
+            "редактор должен быть многострочным: h={}",
+            bottom - top
+        );
+    }
+}
+
+#[cfg(test)]
 mod enter_tests {
     use egui::Modal;
 
@@ -3376,7 +4078,7 @@ mod modal_size_tests {
 
     #[test]
     fn modal_size_clamps_to_screen() {
-        let mut ctx = egui::Context::default();
+        let ctx = egui::Context::default();
         // Экран 800x600
         ctx.set_pixels_per_point(1.0);
         // screen_rect устанавливается в begin_pass — эмулируем через ctx.run
