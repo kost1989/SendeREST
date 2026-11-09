@@ -743,6 +743,25 @@
   3952351, до коммита 8abe54d). В deb-джобу добавлены grep-проверки
   `^Icon=sendrest$` и `^StartupWMClass=sendrest$` в desktop-файл.
 
+### Сессия 34 — package:appimage падал на wget (сеть раннера) (2026-11-09)
+
+- **Симптом**: `package:appimage` упал на серверном раннере `server-docker`
+  (i3-10105): `wget ... appimagetool-x86_64.AppImage` → exit code 4 (network
+  failure). С dev-машины URL отвечает 200 — проблема в сети сервера до
+  `github.com`/`release-assets.githubusercontent.com` (частая ситуация для
+  RU-сетей), при этом раннер `linux-docker` (домашний ПК) качал нормально.
+- **Исправление** (`.gitlab-ci.yml`, package:appimage):
+  1) appimagetool кэшируется (cache key `appimagetool`, путь `.cache/`) —
+     скачивается один раз, дальше джобы берут из кэша; после первого
+     успешного скачивания GitHub больше не нужен;
+  2) скачивание с ретраями: `wget --tries=5 --timeout=30 --continue` и
+     fallback на `curl --retry 5`;
+  3) после скачивания `test -s` — джоба падает сразу, если файл пустой;
+  4) `.cache/` добавлен в .gitignore.
+- **Если GitHub для сервера закрыт совсем** (не сеть лагает, а блокировка):
+  вариант — проксировать через зеркало или скачивать на dev-машине и
+  подкладывать в кэш/артефакт; сейчас рассчитано на ретраи + кэш.
+
 ## Известные особенности
 
 - В egui 0.31 нет `egui::TabArea` — вкладки сделаны через `selectable_label`.

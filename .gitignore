@@ -3,6 +3,7 @@
 /.cargo
 /artifacts
 /pkg
+/.cache
 /.idea/
 /SendeREST-*.AppImage
 /AppDir
