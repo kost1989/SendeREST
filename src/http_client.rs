@@ -31,6 +31,32 @@ pub struct ResponseInfo {
 /// Результат отправки запроса.
 pub type ResponseResult = Result<ResponseInfo, String>;
 
+/// Проверяет, что заголовок можно отправить: имя — видимый ASCII без «:»,
+/// значение — видимый ASCII + таб. HTTP-заголовки по стандарту (RFC 9110)
+/// не допускают кириллицу и другие не-ASCII символы, а также управляющие
+/// байты (защита и от header injection через «\n»); reqwest отклонил бы
+/// такой заголовок невнятной ошибкой уже при отправке — валидируем заранее
+/// с понятным сообщением.
+pub fn validate_header(name: &str, value: &str) -> Result<(), String> {
+    let name_valid = !name.is_empty()
+        && !name.contains(':')
+        && name.bytes().all(|b| (0x21..=0x7E).contains(&b));
+    if !name_valid {
+        return Err(format!(
+            "Invalid header name \"{name}\": header names must contain only visible ASCII characters (no Cyrillic, spaces or control characters)"
+        ));
+    }
+    let value_valid = value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7E).contains(&b));
+    if !value_valid {
+        return Err(format!(
+            "Invalid value for header \"{name}\": header values must contain only visible ASCII characters (no Cyrillic or control characters)"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod error_chain_tests {
     use super::error_chain;

@@ -119,6 +119,13 @@ pub fn parse_curl(input: &str) -> Result<ParsedCurl, String> {
         return Err(format!("Неподдерживаемая схема URL: {url}"));
     }
 
+    // Заголовки curl должны быть валидными HTTP-заголовками: кириллица и
+    // прочие не-ASCII/управляющие символы в имени или значении запрещены
+    for (name, value) in &headers {
+        crate::http_client::validate_header(name, value)
+            .map_err(|e| format!("Invalid header in curl command: {e}"))?;
+    }
+
     // curl -G переносит -d данные в query string
     if force_get && !body_parts.is_empty() {
         if let Ok(mut parsed) = reqwest::Url::parse(&url) {
@@ -404,5 +411,32 @@ mod tests {
     fn invalid_scheme_rejected() {
         assert!(parse_curl("curl ftp://example.com").is_err());
         assert!(parse_curl("curl example.com").is_err());
+    }
+
+    #[test]
+    fn cyrillic_header_value_rejected() {
+        let p = parse_curl(r#"curl -H "X-Test: привет" https://example.com"#);
+        assert!(p.is_err(), "кириллица в значении заголовка должна отклоняться");
+    }
+
+    #[test]
+    fn cyrillic_header_name_rejected() {
+        let p = parse_curl(r#"curl -H "Заголовок: value" https://example.com"#);
+        assert!(p.is_err(), "кириллица в имени заголовка должна отклоняться");
+    }
+
+    #[test]
+    fn user_agent_with_cyrillic_rejected() {
+        let p = parse_curl(r#"curl -A "Агент/1.0" https://example.com"#);
+        assert!(p.is_err(), "кириллица в User-Agent должна отклоняться");
+    }
+
+    #[test]
+    fn ascii_headers_still_accepted() {
+        let p = parse_curl(
+            r#"curl -H "X-Test: value-1_2" -A "Agent/1.0" -b "sid=abc" https://example.com"#,
+        )
+        .unwrap();
+        assert_eq!(p.headers.len(), 3);
     }
 }

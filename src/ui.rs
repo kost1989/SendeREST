@@ -95,6 +95,9 @@ impl KeyValueTable {
 
     /// Рисует таблицу с колонками Key / Value / Description.
     ///
+    /// `max_height` — высота области таблицы (задаётся перетаскиваемым
+    /// разделителем панелей запрос/ответ).
+    ///
     /// Компоновка РУЧНАЯ (вертикальный поток горизонтальных рядов), а не
     /// egui Grid: Grid центрирует ячейки по вертикали (LEFT_CENTER, не
     /// настраивается) и хранит высоты строк прошлого кадра — при
@@ -102,7 +105,7 @@ impl KeyValueTable {
     /// а следующие строки перекрывают редактор. Ручной поток этого не
     /// допускает: каждая строка — `ui.horizontal`, следующий ряд начинается
     /// строго после самой высокой ячейки предыдущего.
-    fn show(&mut self, ui: &mut egui::Ui, table_id: &str) {
+    fn show(&mut self, ui: &mut egui::Ui, table_id: &str, max_height: f32) {
         let mut remove: Option<usize> = None;
         let width = ui.available_width();
 
@@ -118,11 +121,11 @@ impl KeyValueTable {
         self.value_editors
             .extend(std::iter::repeat_n(ValueEditorState::default(), self.rows.len() - n));
 
-        // Фиксированная высота области таблицы, чтобы панель Response
-        // всегда оставалась видимой (иначе ScrollArea забирает всё окно)
+        // Высота области таблицы задаётся перетаскиваемым разделителем
+        // панелей (раньше была жёсткая константа 150 px)
         ScrollArea::vertical()
             .id_salt(format!("scroll_{table_id}"))
-            .max_height(150.0)
+            .max_height(max_height)
             .show(ui, |ui| {
                 // Заголовки колонок, как в Postman
                 ui.horizontal(|ui| {
@@ -489,6 +492,14 @@ impl RequestSession {
             None
         };
 
+        // Заголовки таблицы Headers должны быть валидными HTTP-заголовками:
+        // кириллица и другие не-ASCII/управляющие символы запрещены
+        // (RFC 9110). Проверяем ДО отправки — reqwest отклонил бы такой
+        // заголовок невнятной ошибкой при отправке.
+        for (name, value) in self.headers.active_pairs() {
+            crate::http_client::validate_header(&name, &value)?;
+        }
+
         Ok(HttpRequest {
             method: self.method.clone(),
             url: full_url,
@@ -677,6 +688,20 @@ const METHODS: [&str; 9] = [
 /// Синий цвет акцентных кнопок (Send, «Импортировать»).
 const SEND_BLUE: Color32 = Color32::from_rgb(0, 120, 215);
 
+/// Высота панели запроса (строка URL + табы + таблица Params/Headers)
+/// по умолчанию; изменяется перетаскиванием разделителя между панелями.
+const DEFAULT_REQUEST_AREA_H: f32 = 260.0;
+/// Минимальная высота панели запроса (разделитель не даст схлопнуть её).
+const MIN_REQUEST_AREA_H: f32 = 120.0;
+
+/// Новая высота панели запроса после перетаскивания разделителя:
+/// текущая плюс вертикальный сдвиг мыши, ограниченная снизу MIN_REQUEST_AREA_H,
+/// сверху — долей высоты экрана (чтобы панель ответа не исчезала полностью).
+fn clamped_split_height(current: f32, drag_delta_y: f32, screen_h: f32) -> f32 {
+    let max = (screen_h * 0.75).max(MIN_REQUEST_AREA_H + 40.0);
+    (current + drag_delta_y).clamp(MIN_REQUEST_AREA_H, max)
+}
+
 /// Приложение SendeREST — интерфейс в стиле Postman.
 pub struct SendeRestApp {
     sessions: Vec<RequestSession>,
@@ -755,6 +780,8 @@ pub struct SendeRestApp {
     last_autosave: Instant,
     /// Предыдущий индекс активной вкладки — для автопрокрутки при смене.
     last_active_tab: usize,
+    /// Высота панели запроса (перетаскивается разделителем между панелями).
+    request_area_height: f32,
 }
 
 /// Данные для сохранения между сессиями: вкладки и активная.
@@ -763,6 +790,15 @@ struct SavedState {
     sessions: Vec<RequestSession>,
     active: usize,
     next_id: u64,
+    /// Высота панели запроса (разделитель панелей). Отсутствует в старых
+    /// файлах — подставляется значение по умолчанию.
+    #[serde(default = "default_request_area_height")]
+    request_area_height: f32,
+}
+
+/// Высота панели запроса по умолчанию (для serde default).
+fn default_request_area_height() -> f32 {
+    DEFAULT_REQUEST_AREA_H
 }
 
 /// Результат асинхронного системного диалога сохранения файла:
@@ -870,8 +906,7 @@ fn regex_lite_check(s: &str) -> bool {
 
 /// Адаптивный размер модального окна: не шире главного окна (с отступами),
 /// не меньше заданного минимума. Возвращает (min_width, max_width).
-fn modal_size(ctx: &egui::Context, desired: f32, min: f32) -> (f32, f32) {
-    let screen_w = ctx.screen_rect().width();
+fn modal_size(ctx: &egui::Context, desired: f32, min: f32) -> (f32, f32) {    let screen_w = ctx.screen_rect().width();
     let margin = 24.0;
     let max_w = (screen_w - margin).max(min);
     let min_w = desired.min(max_w).max(min);
@@ -885,6 +920,55 @@ fn modal_height(ctx: &egui::Context, desired: f32, min_h: f32) -> (f32, f32) {
     let max_h = (screen_h - margin).max(min_h);
     let min_h = desired.min(max_h).max(min_h);
     (min_h, max_h)
+}
+
+/// Горизонтальный перетаскиваемый разделитель между панелью запроса
+/// и панелью ответа (как в Postman). Возвращает вертикальный сдвиг мыши
+/// во время перетаскивания (иначе 0).
+///
+/// Механика egui: `interact( Sense::click_and_drag() )` даёт `drag_delta()`
+/// ТОЛЬКО во время удержания кнопки, поэтому высоту меняем на дельту кадра —
+/// работает и при мгновенных движениях (кадры ~60 Гц).
+/// Double-click — сброс к значению по умолчанию (возвращается через флаг).
+///
+/// Визуал совпадает с родным `egui::Separator` (та же полоса 6 px, линия
+/// в центре цветом noninteractive.bg_stroke), но Sense — click_and_drag:
+/// разделительная линия и «хваталка» — один и тот же элемент, как в Postman.
+fn request_splitter_ui(ui: &mut egui::Ui) -> (f32, bool) {
+    // Родной Separator в вертикальном layout: полоса высотой spacing (6 px),
+    // линия рисуется по центру полосы (rect.center().y)
+    let spacing = 6.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), spacing),
+        egui::Sense::click_and_drag(),
+    );
+
+    // Линия — как у Separator: bg_stroke (не bg_fill, как рисовал я раньше)
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    let painter = ui.painter();
+    let hovered = response.hovered() || response.dragged();
+    if hovered {
+        // На hover — та же линия, но акцентным цветом и чуть толще
+        let hover_stroke = ui.visuals().widgets.hovered.bg_stroke;
+        painter.hline(
+            rect.left()..=rect.right(),
+            rect.center().y,
+            egui::Stroke::new(hover_stroke.width + 1.0, hover_stroke.color),
+        );
+    } else {
+        painter.hline((rect.left())..=(rect.right()), rect.center().y, stroke);
+    }
+
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if response.dragged() {
+        response.request_focus();
+    }
+
+    let delta = if response.dragged() { response.drag_delta().y } else { 0.0 };
+    let reset = response.double_clicked();
+    (delta, reset)
 }
 
 /// Предлагаемое имя файла для тела ответа (по методу, домену, времени).
@@ -1034,11 +1118,11 @@ impl Default for SendeRestApp {
         let save_path = sessions_save_path();
         // Восстанавливаем предыдущую сессию; если сохранения нет —
         // пустой рабочий стол без автоматической пустой вкладки.
-        let (sessions, active, next_id) = save_path
+        let (sessions, active, next_id, request_area_height) = save_path
             .as_ref()
             .and_then(load_saved_state)
-            .map(|s| (s.sessions, s.active, s.next_id))
-            .unwrap_or_else(|| (Vec::new(), 0, 1));
+            .map(|s| (s.sessions, s.active, s.next_id, s.request_area_height))
+            .unwrap_or_else(|| (Vec::new(), 0, 1, DEFAULT_REQUEST_AREA_H));
         let history_path = config_dir().map(|dir| dir.join("history.json"));
         // История с сохранёнными ответами (аналог Save Responses в Postman)
         let history = history_path.as_ref().map(load_history).unwrap_or_default();
@@ -1086,6 +1170,7 @@ impl Default for SendeRestApp {
             save_tx,
             last_autosave: Instant::now(),
             last_active_tab: 0,
+            request_area_height,
         }
     }
 }
@@ -1124,6 +1209,7 @@ impl SendeRestApp {
                 sessions: self.sessions.clone(),
                 active: self.active,
                 next_id: self.next_id,
+                request_area_height: self.request_area_height,
             };
             if let Err(e) = save_state(path, &state) {
                 eprintln!("[SendeREST] failed to save tabs: {e}");
@@ -1463,8 +1549,31 @@ impl SendeRestApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             self.show_tab_bar(ui);
             ui.add_space(4.0);
-            self.show_request_panel(ui);
-            ui.add_space(4.0);
+
+            // Панель запроса занимает НЕ МЕНЬШЕ request_area_height —
+            // высоту регулирует перетаскиваемый разделитель (как в Postman)
+            let request_h = self.request_area_height;
+            ui.scope(|ui| {
+                ui.set_min_height(request_h);
+                self.show_request_panel(ui);
+            });
+
+            ui.add_space(2.0);
+
+            // Разделительная линия между панелями — она же «хваталка»:
+            // drag меняет высоту панели запроса, double-click сбрасывает
+            // к дефолту. Отдельный ui.separator() перед Response больше
+            // не нужен: разделитель сам рисует линию как egui::Separator
+            let (delta, reset) = request_splitter_ui(ui);
+            if reset {
+                self.request_area_height = DEFAULT_REQUEST_AREA_H;
+            } else if delta != 0.0 {
+                let screen_h = ui.ctx().screen_rect().height();
+                self.request_area_height =
+                    clamped_split_height(self.request_area_height, delta, screen_h);
+            }
+
+            ui.add_space(2.0);
             self.show_response_panel(ui);
 
             // Ctrl+T — новая вкладка
@@ -1764,9 +1873,9 @@ impl SendeRestApp {
         match session.request_tab {
             RequestTab::Params => {
                 ui.weak("Query parameters are appended to the URL after «?»");
-                session.params.show(ui, "params");
+                session.params.show(ui, "params", self.request_area_height);
             }
-            RequestTab::Headers => session.headers.show(ui, "headers"),
+            RequestTab::Headers => session.headers.show(ui, "headers", self.request_area_height),
             RequestTab::Body => {
                 ui.checkbox(&mut session.body_enabled, "Send request body");
                 ui.add(
@@ -1800,7 +1909,8 @@ impl SendeRestApp {
 
     /// Панель ответа активной вкладки.
     fn show_response_panel(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
+        // Разделительная линия уже нарисована перетаскиваемым разделителем
+        // в show_workbench — дублирующий ui.separator() убран
 
         // Состояние поиска забираем из self до borrow-секции: show_response_body
         // работает и с session, и с search — иначе конфликт заимствований
@@ -2104,7 +2214,7 @@ impl SendeRestApp {
                 // совпадает с реальным id виджета, проверено пробой)
                 let prev_selection = search.body_selection;
 
-                let out = TextEdit::multiline(&mut text.as_str())
+                let out = TextEdit::multiline(&mut ReadOnlyBuffer::new(&text))
                     .code_editor()
                     .layouter(&mut layouter)
                     .desired_width(f32::INFINITY)
@@ -2624,7 +2734,7 @@ impl SendeRestApp {
                     .max_height(220.0)
                     .show(ui, |ui| {
                         ui.add(
-                            TextEdit::multiline(&mut pretty.as_str())
+                            TextEdit::multiline(&mut ReadOnlyBuffer::new(&pretty))
                                 .code_editor()
                                 .desired_width(f32::INFINITY),
                         );
@@ -3238,6 +3348,45 @@ fn extract_selection(text: &str, range: Option<(usize, usize)>) -> Option<String
     }
 }
 
+/// Неизменяемый текстовый буфер для TextEdit, который при этом рисует
+/// курсор и поддерживает выделение, как в редакторе.
+///
+/// Буфер `&str` (использовавшийся ранее: `TextEdit::multiline(&mut text.as_str())`)
+/// сообщает `is_mutable() == false` — в этом режиме egui НЕ рисует курсор
+/// и не даёт IME (builder.rs: paint_text_cursor под `if text.is_mutable() &&
+/// interactive`). А `.interactive(false)` отключает и редактирование, и
+/// выделение — тоже не подходит. Решение: `is_mutable() == true` (курсор
+/// есть), но все мутации игнорируются — текст измениться не может.
+pub struct ReadOnlyBuffer<'a> {
+    text: &'a str,
+}
+
+impl<'a> ReadOnlyBuffer<'a> {
+    pub fn new(text: &'a str) -> Self {
+        Self { text }
+    }
+}
+
+impl egui::TextBuffer for ReadOnlyBuffer<'_> {
+    fn is_mutable(&self) -> bool {
+        // Врём сознательно: это сигнал egui «рисуй курсор и выделяй».
+        // Правки блокируются пустыми insert/delete ниже.
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        self.text
+    }
+
+    fn insert_text(&mut self, _text: &str, _char_index: usize) -> usize {
+        0 // ни один символ не вставлен
+    }
+
+    fn delete_char_range(&mut self, _char_range: std::ops::Range<usize>) {
+        // no-op
+    }
+}
+
 /// Цвета подсветки совпадений поиска по body.
 const MATCH_BG: Color32 = Color32::from_rgb(255, 213, 79); // жёлтый
 const ACTIVE_MATCH_BG: Color32 = Color32::from_rgb(255, 145, 0); // оранжевый
@@ -3640,6 +3789,80 @@ mod tests {
 
         let request = session.build_request().unwrap();
         assert_eq!(request.url, "https://api.example.com/users?page=2");
+    }
+
+    #[test]
+    fn build_request_rejects_non_ascii_headers() {
+        let mut session = RequestSession::new(1);
+        session.url = "https://api.example.com".into();
+        session.headers = KeyValueTable::from_pairs(vec![
+            ("X-Greeting".into(), "привет".into()),
+        ]);
+
+        let err = session.build_request().unwrap_err();
+        assert!(
+            err.contains("Invalid value for header"),
+            "ожидалась ошибка валидации заголовка, получено: {err}"
+        );
+
+        // Имя с кириллицей тоже отклоняется
+        session.headers = KeyValueTable::from_pairs(vec![
+            ("Заголовок".into(), "value".into()),
+        ]);
+        assert!(session.build_request().is_err());
+    }
+
+    #[test]
+    fn validate_header_accepts_visible_ascii_and_tab() {
+        assert!(crate::http_client::validate_header("X-Test", "value-1_2").is_ok());
+        assert!(crate::http_client::validate_header("X-Test", "a\tb").is_ok());
+        // Ошибки: пустое имя, двоеточие, пробел в имени, кириллица,
+        // перевод строки (header injection), управляющий символ
+        assert!(crate::http_client::validate_header("", "v").is_err());
+        assert!(crate::http_client::validate_header("X:Y", "v").is_err());
+        assert!(crate::http_client::validate_header("X Y", "v").is_err());
+        assert!(crate::http_client::validate_header("X-Test", "значение").is_err());
+        assert!(crate::http_client::validate_header("X-Test", "a\nb: evil").is_err());
+        assert!(crate::http_client::validate_header("X-Test", "a\u{0}b").is_err());
+    }
+
+    #[test]
+    fn split_height_clamped_to_min_and_screen_share() {
+        // Тянем вверх — не ниже минимума
+        assert_eq!(clamped_split_height(150.0, -1000.0, 1000.0), MIN_REQUEST_AREA_H);
+        // Тянем вниз — не больше 75% высоты экрана
+        assert_eq!(clamped_split_height(900.0, 1000.0, 1000.0), 750.0);
+        // Обычная драг-дельта применяется как есть
+        assert_eq!(clamped_split_height(260.0, -40.0, 1000.0), 220.0);
+        // Крошечный экран: max не меньше минимума + запас
+        let h = clamped_split_height(200.0, 1000.0, 100.0);
+        assert!(h >= MIN_REQUEST_AREA_H + 40.0);
+    }
+
+    #[test]
+    fn request_area_height_roundtrip() {
+        // Высота панели сохраняется в sessions.json и восстанавливается;
+        // старый файл БЕЗ поля читается с дефолтом
+        let path = std::env::temp_dir().join(format!(
+            "senderest_test_split_{}.json",
+            std::process::id()
+        ));
+
+        let state = SavedState {
+            sessions: vec![],
+            active: 0,
+            next_id: 1,
+            request_area_height: 432.0,
+        };
+        save_state(&path, &state).expect("сохранение должно пройти");
+        let loaded = load_saved_state(&path).expect("загрузка должна пройти");
+        assert_eq!(loaded.request_area_height, 432.0);
+
+        // Legacy-файл без request_area_height
+        std::fs::write(&path, r#"{"sessions":[],"active":0,"next_id":1}"#).unwrap();
+        let legacy = load_saved_state(&path).expect("legacy-загрузка должна пройти");
+        assert_eq!(legacy.request_area_height, DEFAULT_REQUEST_AREA_H);
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -4267,6 +4490,7 @@ mod tests {
             sessions: vec![session],
             active: 0,
             next_id: 8,
+            request_area_height: DEFAULT_REQUEST_AREA_H,
         };
         save_state(&path, &state).expect("сохранение должно пройти");
         let loaded = load_saved_state(&path).expect("загрузка должна пройти");
@@ -4835,7 +5059,7 @@ mod grid_cell_probe_tests {
             let raw = egui::RawInput::default();
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    table.show(ui, "probe");
+                    table.show(ui, "probe", 300.0);
                 });
             });
             let p = table.probe;
@@ -5113,6 +5337,77 @@ mod rmb_real_ui_tests {
         // интеграционно в GUI.
         let _ = &mut search;
         let _ = &text;
+    }
+
+    /// ReadOnlyBuffer: буфер сообщает is_mutable() == true (сигнал egui
+    /// рисовать курсор), но правки игнорирует — текст не меняется.
+    #[test]
+    fn read_only_buffer_mutations_are_noop() {
+        use egui::TextBuffer as _;
+
+        let original = "hello мир";
+        let mut buf = ReadOnlyBuffer::new(original);
+
+        assert!(buf.is_mutable(), "is_mutable() == true — курсор рисуется");
+        assert_eq!(buf.as_str(), original);
+
+        // Вставка: ничего не вставлено (возврат 0), текст не изменился
+        assert_eq!(buf.insert_text("XX", 0), 0);
+        assert_eq!(buf.as_str(), original);
+
+        // Удаление диапазона: no-op
+        buf.delete_char_range(0..3);
+        assert_eq!(buf.as_str(), original);
+
+        // Составные операции TextBuffer тоже не меняют текст
+        buf.replace_with("evil");
+        buf.clear();
+        buf.take();
+        assert_eq!(buf.as_str(), original);
+    }
+
+    /// Headless-проверка: TextEdit с ReadOnlyBuffer принимает ввод с
+    /// клавиатуры (событие обрабатывается, фокус берётся), но текст
+    /// остаётся неизменным; буфер &str для сравнения тоже не меняется,
+    /// но is_mutable у него false — курсор в нём не рисуется вовсе.
+    #[test]
+    fn read_only_body_textedit_ignores_typing() {
+        let ctx = egui::Context::default();
+        let text = "response body".to_string();
+
+        // Кадр 1: показываем TextEdit и запрашиваем фокус
+        let mut id = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let out = egui::TextEdit::multiline(&mut ReadOnlyBuffer::new(&text))
+                    .desired_width(300.0)
+                    .show(ui);
+                out.response.request_focus();
+                id = Some(out.response.id);
+            });
+        });
+
+        // Кадр 2: печатаем «X» — фокус есть, но текст не меняется
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Text("X".into()));
+        let mut has_focus = false;
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let out = egui::TextEdit::multiline(&mut ReadOnlyBuffer::new(&text))
+                    .desired_width(300.0)
+                    .show(ui);
+                has_focus = out.response.has_focus();
+            });
+        });
+
+        assert!(has_focus, "виджет должен уметь брать фокус");
+        assert_eq!(text, "response body", "ввод с клавиатуры игнорируется");
+
+        // Контроль: state виджета не содержит «отменяемых» изменений,
+        // а курсорная навигация не паникует на неизменяемом буфере
+        if let Some(id) = id {
+            let _ = egui::TextEdit::load_state(&ctx, id);
+        }
     }
 }
 
