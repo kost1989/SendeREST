@@ -1584,10 +1584,8 @@ impl SendeRestApp {
         ui.separator();
         ui.add_space(2.0);
 
-        // Ctrl+T — новая вкладка
-        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::T)) {
-            self.new_tab();
-        }
+        // Ctrl+T обрабатывается в show_workbench (единая точка — иначе
+        // двойное срабатывание в одном кадре создаёт две вкладки).
 
         if let Some(i) = activate {
             self.active = i;
