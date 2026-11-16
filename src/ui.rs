@@ -518,6 +518,17 @@ fn tab_title(url: &str) -> String {
         .unwrap_or_else(|| "Untitled".to_string())
 }
 
+/// Индекс вкладки после переноса по границе вставки `boundary` (0..=len).
+/// Граница — позиция МЕЖДУ вкладками; если она правее исходной вкладки,
+/// после удаления перемещаемой вкладки граница сдвигается на одну влево.
+fn drop_to_index(from: usize, boundary: usize) -> usize {
+    if boundary > from {
+        boundary - 1
+    } else {
+        boundary
+    }
+}
+
 /// Запись в истории запросов (открывается в модальном окне «History»).
 /// Сохраняется на диск вместе с ответом (аналог Save Responses в Postman).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1202,6 +1213,34 @@ impl SendeRestApp {
         self.save_sessions();
     }
 
+    /// Переставляет вкладку `from` на позицию `to` (индекс в списке).
+    /// Активная вкладка «переезжает» вместе со своим содержимым.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.sessions.len() || to >= self.sessions.len() || from == to {
+            return;
+        }
+        let session = self.sessions.remove(from);
+        self.sessions.insert(to, session);
+
+        if self.active == from {
+            // Активную вкладку тащим — она остаётся активной на новом месте.
+            self.active = to;
+        } else {
+            // Индекс активной вкладки корректируем: сначала удаление,
+            // затем вставка (если она произошла до неё).
+            let mut active = self.active;
+            if from < active {
+                active -= 1;
+            }
+            if to <= active {
+                active += 1;
+            }
+            self.active = active;
+        }
+        self.last_active_tab = self.active;
+        self.save_sessions();
+    }
+
     /// Пишет вкладки на диск (тихо, при ошибке — только лог в stderr).
     fn save_sessions(&self) {
         if let Some(path) = &self.save_path {
@@ -1591,6 +1630,9 @@ impl SendeRestApp {
         // полосу прокрутки назад, не давая добраться до дальних вкладок).
         let mut close: Option<usize> = None;
         let mut activate: Option<usize> = None;
+        // Перемещение вкладки: (откуда, куда) — применяется после цикла,
+        // чтобы не менять sessions во время их обхода.
+        let mut reorder: Option<(usize, usize)> = None;
 
         // Локальный стиль только для вкладок:
         // 1) колесо мыши скроллит горизонтальную область без Shift;
@@ -1609,7 +1651,15 @@ impl SendeRestApp {
             .auto_shrink([false, true])
             .drag_to_scroll(true)
             .show(ui, |ui| {
+                // Видимая область вкладок — для автоскролла и проверки,
+                // что вкладку отпустили именно над строкой вкладок.
+                let viewport = ui.clip_rect();
                 ui.horizontal(|ui| {
+                    // Прямоугольники вкладок в экранных координатах:
+                    // по ним вычисляется позиция вставки при перетаскивании.
+                    let mut tab_rects: Vec<egui::Rect> =
+                        Vec::with_capacity(self.sessions.len());
+
                     for (i, session) in self.sessions.iter_mut().enumerate() {
                         let label = format!("{} {}", &session.method, &session.title);
                         // Полный URL (база + Params) — в тултипе вкладки
@@ -1624,45 +1674,106 @@ impl SendeRestApp {
                         // решает проблему переполнения, полный URL — в тултипе
 
                         // Вкладка как единый Frame: текст + крестик в одной рамке.
-                        let (tab_clicked, close_clicked) = egui::Frame::default()
-                            .fill(fill)
-                            .corner_radius(4.0)
-                            .inner_margin(egui::Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let text = ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(&label).size(13.0),
-                                            )
-                                            .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_text(&url)
-                                        // Кликабельная Label по умолчанию показывает
-                                        // текстовый курсор ввода — вкладке положен
-                                        // обычный указатель мыши
-                                        .on_hover_cursor(egui::CursorIcon::Default);
-                                    let cross = ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new("❌").size(11.0),
-                                            )
-                                            .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_text("Close tab")
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    (text.clicked(), cross.clicked())
-                                })
-                                .inner
-                            })
-                            .inner;
+                        // Внутри — только неинтерактивные подписи, а один
+                        // невидимый слой поверх всей вкладки ловит и клик
+                        // (выбор вкладки), и перетаскивание. ВАЖНО:
+                        // Sense::click_and_drag — egui ждёт движения мыши,
+                        // прежде чем начать drag, поэтому обычный клик
+                        // выбирает вкладку, а не тащит её (drag-only sense
+                        // начинает drag сразу при нажатии и «съедает» клик).
+                        let drag_id = egui::Id::new(("request_tab_dnd", i));
+                        let primary_down =
+                            ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+                        let being_dragged =
+                            ui.ctx().is_being_dragged(drag_id) && primary_down;
 
-                        if tab_clicked {
-                            activate = Some(i);
-                        }
-                        if close_clicked {
-                            close = Some(i);
-                        }
+                        let draw_content = |ui: &mut egui::Ui| -> (egui::Rect, egui::Rect) {
+                            let frame = egui::Frame::default()
+                                .fill(fill)
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::Label::new(
+                                            RichText::new(&label).size(13.0),
+                                        ));
+                                        ui.add(egui::Label::new(
+                                            RichText::new("❌").size(11.0),
+                                        ))
+                                        .rect
+                                    })
+                                    .inner
+                                });
+                            (frame.response.rect, frame.inner)
+                        };
+
+                        let (tab_rect, _cross_rect) = if being_dragged {
+                            // Во время перетаскивания вкладка рисуется у
+                            // курсора (Tooltip-слой), а её место в строке
+                            // остаётся пустым. Payload выставляем и здесь:
+                            // в первый кадр drag egui ещё не отдаёт флаг
+                            // response.dragged(), поэтому кадром позже
+                            // (когда вкладка уже «в воздухе») payload нужно
+                            // подтверждать — иначе он не доживёт до отпускания.
+                            if primary_down {
+                                egui::DragAndDrop::set_payload(ui.ctx(), i);
+                            }
+                            let layer_id = egui::LayerId::new(egui::Order::Tooltip, drag_id);
+                            let floating = ui.scope_builder(
+                                egui::UiBuilder::new().layer_id(layer_id),
+                                draw_content,
+                            );
+                            if let Some(pointer) = ui.ctx().pointer_interact_pos() {
+                                let delta = pointer - floating.response.rect.center();
+                                ui.ctx().transform_layer_shapes(
+                                    layer_id,
+                                    egui::emath::TSTransform::from_translation(delta),
+                                );
+                            }
+                            floating.inner
+                        } else {
+                            let (tab_rect, cross_rect) = draw_content(ui);
+                            let resp = ui.interact(
+                                tab_rect,
+                                drag_id,
+                                egui::Sense::click_and_drag(),
+                            );
+
+                            // payload для индикатора вставки и перестановки;
+                            // только левая кнопка мыши (right-drag игнорируем)
+                            if resp.dragged() && primary_down {
+                                egui::DragAndDrop::set_payload(ui.ctx(), i);
+                            }
+
+                            if resp.clicked() {
+                                let over_cross = resp
+                                    .interact_pointer_pos()
+                                    .is_some_and(|pos| cross_rect.contains(pos));
+                                if over_cross {
+                                    close = Some(i);
+                                } else {
+                                    activate = Some(i);
+                                }
+                            }
+
+                            if resp.hovered() {
+                                let over_cross = ui
+                                    .ctx()
+                                    .pointer_hover_pos()
+                                    .is_some_and(|pos| cross_rect.contains(pos));
+                                ui.ctx().set_cursor_icon(if over_cross {
+                                    egui::CursorIcon::PointingHand
+                                } else {
+                                    egui::CursorIcon::Default
+                                });
+                                let tip =
+                                    if over_cross { "Close tab" } else { url.as_str() };
+                                resp.on_hover_text(tip);
+                            }
+
+                            (tab_rect, cross_rect)
+                        };
+                        tab_rects.push(tab_rect);
 
                         // Автопрокрутка к активной вкладке — только когда
                         // активная вкладка СМЕНИЛАСЬ (в кадре смены), а не
@@ -1673,6 +1784,70 @@ impl SendeRestApp {
                                 ui.min_rect(),
                                 Some(egui::Align::Center),
                             );
+                        }
+                    }
+
+                    // Перетаскивание вкладки: показываем линию вставки,
+                    // автоскроллим у краёв и на отпускании меняем порядок.
+                    // Payload (индекс вкладки) живёт до конца кадра отпускания.
+                    if let Some(from) = egui::DragAndDrop::payload::<usize>(ui.ctx())
+                        .map(|payload| *payload)
+                    {
+                        if let Some(pointer) = ui.ctx().pointer_interact_pos() {
+                            // Автоскролл: у левого/правого края строки вкладок
+                            // прокручиваем содержимое, чтобы добраться до
+                            // невидимых вкладок, не отпуская кнопку мыши.
+                            let edge = 24.0;
+                            let dt = ui.input(|i| i.stable_dt).min(0.1);
+                            let mut scroll_delta = 0.0;
+                            if pointer.x < viewport.left() + edge {
+                                let k = ((viewport.left() + edge - pointer.x) / edge)
+                                    .clamp(0.0, 1.0);
+                                scroll_delta = 700.0 * k * dt;
+                            } else if pointer.x > viewport.right() - edge {
+                                let k = ((pointer.x - (viewport.right() - edge)) / edge)
+                                    .clamp(0.0, 1.0);
+                                scroll_delta = -700.0 * k * dt;
+                            }
+                            if scroll_delta != 0.0 {
+                                ui.scroll_with_delta(egui::vec2(scroll_delta, 0.0));
+                                ui.ctx().request_repaint();
+                            }
+
+                            // Граница вставки: до середины вкладки — перед ней,
+                            // после — за ней; за последней — в самый конец.
+                            let boundary = tab_rects
+                                .iter()
+                                .position(|rect| pointer.x < rect.center().x)
+                                .unwrap_or(tab_rects.len());
+
+                            // Линия-индикатор будущей позиции вкладки
+                            if let (Some(first), Some(last)) =
+                                (tab_rects.first(), tab_rects.last())
+                            {
+                                let spacing = ui.spacing().item_spacing.x;
+                                let x = if boundary < tab_rects.len() {
+                                    tab_rects[boundary].left() - spacing * 0.5
+                                } else {
+                                    last.right() + spacing * 0.5
+                                };
+                                let marker = egui::Rect::from_min_max(
+                                    egui::pos2(x - 1.5, first.top()),
+                                    egui::pos2(x + 1.5, last.bottom()),
+                                );
+                                ui.painter().rect_filled(marker, 1.0, SEND_BLUE);
+                            }
+
+                            if ui.input(|i| i.pointer.any_released())
+                                && viewport
+                                    .expand2(egui::vec2(0.0, 24.0))
+                                    .contains(pointer)
+                            {
+                                let to = drop_to_index(from, boundary);
+                                if to != from && from < self.sessions.len() {
+                                    reorder = Some((from, to));
+                                }
+                            }
                         }
                     }
 
@@ -1701,6 +1876,9 @@ impl SendeRestApp {
         }
         if let Some(i) = close {
             self.close_tab(i);
+        }
+        if let Some((from, to)) = reorder {
+            self.move_tab(from, to);
         }
         // Запоминаем активную вкладку после всех операций (открытие/закрытие)
         if self.active < self.sessions.len() {
@@ -4454,6 +4632,292 @@ mod tests {
         app.sessions.push(RequestSession::new(id));
         app.close_tab(0);
         assert!(app.sessions.is_empty(), "после закрытия последней вкладки не должно создаваться пустой");
+    }
+
+    /// Три вкладки с узнаваемыми URL — для тестов перестановки.
+    fn app_with_three_tabs() -> SendeRestApp {
+        let mut app = SendeRestApp {
+            save_path: None,
+            ..Default::default()
+        };
+        app.sessions.clear();
+        for host in ["a.example", "b.example", "c.example"] {
+            let id = app.next_id;
+            app.next_id += 1;
+            let mut session = RequestSession::new(id);
+            session.url = format!("https://{host}");
+            session.title = tab_title(&session.url);
+            app.sessions.push(session);
+        }
+        app.active = 0;
+        app
+    }
+
+    fn tab_hosts(app: &SendeRestApp) -> Vec<String> {
+        app.sessions.iter().map(|s| s.title.clone()).collect()
+    }
+
+    #[test]
+    fn drop_to_index_accounts_for_removal() {
+        // Граница правее исходной вкладки сдвигается на одну после удаления.
+        assert_eq!(drop_to_index(1, 0), 0);
+        assert_eq!(drop_to_index(1, 1), 1); // перед собой — без изменений
+        assert_eq!(drop_to_index(1, 2), 1); // сразу после себя — без изменений
+        assert_eq!(drop_to_index(1, 3), 2); // в самый конец
+        assert_eq!(drop_to_index(0, 3), 2);
+        assert_eq!(drop_to_index(2, 0), 0); // в самое начало
+    }
+
+    #[test]
+    fn move_tab_reorders_and_keeps_active_with_content() {
+        let mut app = app_with_three_tabs();
+        // Тащим активную (A) в конец: A,B,C → B,C,A, активная остаётся A.
+        app.move_tab(0, 2);
+        assert_eq!(tab_hosts(&app), ["b.example", "c.example", "a.example"]);
+        assert_eq!(app.active, 2, "активная вкладка переезжает вместе с содержимым");
+
+        // Тащим НЕактивную (B, индекс 0) за C: B,C,A → C,A,B;
+        // активная A была индексом 1, должна остаться на A (индекс 1).
+        app.move_tab(0, 2);
+        assert_eq!(tab_hosts(&app), ["c.example", "a.example", "b.example"]);
+        assert_eq!(app.active, 1, "индекс активной вкладки корректируется");
+
+        // Тащим C (индекс 0) в самое начало — порядок не меняется.
+        app.move_tab(0, 0);
+        assert_eq!(tab_hosts(&app), ["c.example", "a.example", "b.example"]);
+        assert_eq!(app.active, 1);
+    }
+
+    #[test]
+    fn move_tab_ignores_out_of_bounds() {
+        let mut app = app_with_three_tabs();
+        app.move_tab(0, 3); // to за пределами списка
+        app.move_tab(5, 0); // from за пределами списка
+        assert_eq!(tab_hosts(&app), ["a.example", "b.example", "c.example"]);
+    }
+
+    /// Headless-проверка реального drag&drop: тянем первую вкладку за
+    /// правый край третьей и отпускаем — она должна встать в конец.
+    #[test]
+    fn dragging_tab_to_the_right_reorders_tabs() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_three_tabs();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 400.0));
+
+        let run = |app: &mut SendeRestApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.show_tab_bar(ui));
+            });
+        };
+
+        // Кадр раскладки — узнаём прямоугольники вкладок
+        run(&mut app, vec![]);
+        let rect_of = |i: usize| {
+            ctx.read_response(egui::Id::new(("request_tab_dnd", i)))
+                .expect("вкладка должна быть зарегистрирована")
+                .rect
+        };
+        let first = rect_of(0);
+        let last = rect_of(2);
+
+        // Нажали на первую вкладку
+        run(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(first.center()),
+                egui::Event::PointerButton {
+                    pos: first.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+
+        // Ведём к правому краю третьей вкладки (несколько кадров)
+        let target = egui::pos2(last.right() - 1.0, first.center().y);
+        let steps = 5;
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            let pos = first.center().lerp(target, t);
+            run(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        }
+
+        // Отпустили — порядок должен измениться в этом же кадре
+        run(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+
+        assert_eq!(
+            tab_hosts(&app),
+            ["b.example", "c.example", "a.example"],
+            "первая вкладка должна переехать в конец"
+        );
+    }
+
+    /// Нажатие+отпускание без движения — это КЛИК: вкладка выбирается,
+    /// а не перетаскивается (регрессия drag-only sense).
+    #[test]
+    fn clicking_tab_activates_it() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_three_tabs();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 400.0));
+
+        let run = |app: &mut SendeRestApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.show_tab_bar(ui));
+            });
+        };
+
+        run(&mut app, vec![]);
+        let second = ctx
+            .read_response(egui::Id::new(("request_tab_dnd", 1)))
+            .expect("вкладка должна быть зарегистрирована")
+            .rect;
+
+        // Короткий клик по второй вкладке
+        for pressed in [true, false] {
+            run(
+                &mut app,
+                vec![egui::Event::PointerButton {
+                    pos: second.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+
+        assert_eq!(app.active, 1, "клик по вкладке должен её выбирать");
+        assert_eq!(
+            tab_hosts(&app),
+            ["a.example", "b.example", "c.example"],
+            "клик не должен менять порядок вкладок"
+        );
+    }
+
+    /// Клик по крестику внутри вкладки закрывает именно её (попадание
+    /// определяется по положению курсора внутри rect'а крестика).
+    #[test]
+    fn clicking_tab_cross_closes_it() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_three_tabs();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 400.0));
+
+        let run = |app: &mut SendeRestApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.show_tab_bar(ui));
+            });
+        };
+
+        run(&mut app, vec![]);
+        let last = ctx
+            .read_response(egui::Id::new(("request_tab_dnd", 2)))
+            .expect("вкладка должна быть зарегистрирована")
+            .rect;
+        // Крестик — последний элемент вкладки с отступом 8 px справа
+        let cross = egui::pos2(last.right() - 13.0, last.center().y);
+
+        for pressed in [true, false] {
+            run(
+                &mut app,
+                vec![egui::Event::PointerButton {
+                    pos: cross,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+
+        assert_eq!(app.sessions.len(), 2, "клик по ❌ должен закрыть вкладку");
+        assert_eq!(tab_hosts(&app), ["a.example", "b.example"]);
+    }
+
+    /// Правая кнопка мыши не должна ни выбирать вкладку, ни запускать
+    /// перестановку (drag начинается только с левой кнопкой).
+    #[test]
+    fn right_button_does_not_drag_or_activate_tab() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_three_tabs();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 400.0));
+
+        let run = |app: &mut SendeRestApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.show_tab_bar(ui));
+            });
+        };
+
+        run(&mut app, vec![]);
+        let first = ctx
+            .read_response(egui::Id::new(("request_tab_dnd", 0)))
+            .expect("вкладка должна быть зарегистрирована")
+            .rect;
+        let last = ctx
+            .read_response(egui::Id::new(("request_tab_dnd", 2)))
+            .expect("вкладка должна быть зарегистрирована")
+            .rect;
+
+        // Правой кнопкой: нажали на первую, провели к третьей, отпустили
+        run(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: first.center(),
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+        );
+        let target = egui::pos2(last.right() - 1.0, first.center().y);
+        for step in 1..=5 {
+            let t = step as f32 / 5.0;
+            run(
+                &mut app,
+                vec![egui::Event::PointerMoved(first.center().lerp(target, t))],
+            );
+        }
+        run(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+
+        assert_eq!(app.active, 0, "правая кнопка не выбирает вкладку");
+        assert_eq!(
+            tab_hosts(&app),
+            ["a.example", "b.example", "c.example"],
+            "правая кнопка не переставляет вкладки"
+        );
     }
 
     #[test]
