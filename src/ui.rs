@@ -2164,7 +2164,9 @@ impl SendeRestApp {
                 };
 
                 if copy_clicked {
-                    let ok = copy_to_clipboard(&info.body);
+                    // Копируем то же, что видно в панели Body (pretty-JSON),
+                    // а не сырое тело ответа
+                    let ok = copy_to_clipboard(&Self::displayed_body(info));
                     self.copy_failed = !ok;
                     self.copied_at = Some(Instant::now());
                 }
@@ -2348,7 +2350,7 @@ impl SendeRestApp {
         }
 
         // Текст для отображения: pretty-JSON либо как есть
-        let text = Self::pretty_body(&info.body);
+        let text = Self::displayed_body(info);
 
         // Обновляем совпадения при изменении запроса/текста
         search.update_matches(&text);
@@ -3480,6 +3482,14 @@ impl SendeRestApp {
         }
     }
 
+    /// Тело ответа в том виде, в котором оно показывается в панели Response:
+    /// pretty-JSON, если тело — валидный JSON, иначе как есть.
+    /// Используется и для отрисовки, и для копирования — скопированное
+    /// должно совпадать с увиденным.
+    fn displayed_body(info: &ResponseInfo) -> String {
+        Self::pretty_body(&info.body)
+    }
+
     /// Пытается отформатировать тело как JSON.
     fn pretty_body(body: &str) -> String {
         match serde_json::from_str::<serde_json::Value>(body) {
@@ -4406,6 +4416,41 @@ mod tests {
 
         // Выход за границы (устаревший state) → безопасный None
         assert!(extract_selection(text, Some((0, 999))).is_none());
+    }
+
+    /// Баг: кнопка «📋 Copy response» копировала СЫРОЕ тело ответа (одна
+    /// строка), тогда как в панели Body показывается pretty-JSON.
+    /// Копирование должно брать ровно то, что видно на экране.
+    #[test]
+    fn copy_response_uses_pretty_body() {
+        let info = ResponseInfo {
+            status: 200,
+            reason: "OK".into(),
+            duration_ms: 5,
+            size_bytes: 21,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"b":2,"a":[1,2]}"#.into(),
+            raw_body: Vec::new(),
+        };
+
+        let copied = SendeRestApp::displayed_body(&info);
+        assert!(
+            copied.contains('\n'),
+            "pretty-JSON должен быть многострочным: {copied}"
+        );
+        assert!(
+            copied.contains("\n  \"a\": ["),
+            "ожидался pretty-JSON с отступами: {copied}"
+        );
+        // Это же значение уходит в буфер обмена кнопкой Copy
+        assert_eq!(copied, SendeRestApp::pretty_body(&info.body));
+
+        // Не-JSON тело копируется без изменений
+        let plain = ResponseInfo {
+            body: "Hello, world!".into(),
+            ..info
+        };
+        assert_eq!(SendeRestApp::displayed_body(&plain), "Hello, world!");
     }
 
     /// Баг: правый клик по выделенному тексту сбрасывал выделение
