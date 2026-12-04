@@ -65,12 +65,22 @@ macOS-джобы в CI нет (нет Mac-железа); при появлени
 **Установка .deb на Debian/Ubuntu:**
 
 ```bash
+cd ~/Downloads                      # каталог, куда скачан пакет
+file sendrest-linux-amd64.deb       # должно быть: Debian binary package
 sudo apt install ./sendrest-linux-amd64.deb
 sendrest   # запуск
 ```
 
-⚠️ Не запускайте .deb как `./sendrest-linux-amd64.deb` — это бинарный пакет
-(ar-архив), а не скрипт. Проверка файла: `file *.deb` → `Debian binary package`.
+⚠️ Не запускайте .deb как `./sendrest-linux-amd64.deb` (и не выбирайте
+«Запустить» в файловом менеджере) — это бинарный пакет (ar-архив), а не скрипт.
+Именно поэтому bash отвечает `синтаксическая ошибка ... "newline" \`!<arch>'`:
+`!<arch>` — первые байты любого .deb. Устанавливать нужно пакетным менеджером
+(`apt install`/`dpkg -i`/двойной клик → «Открыть в менеджере пакетов»).
+
+Если качали кнопкой «Download artifacts» в GitLab, приходит **zip-архив**
+`sendrest-deb-<sha>.zip` — сначала распакуйте его, внутри лежит
+`artifacts/deb/sendrest-linux-amd64.deb`. Проверка: `file *.deb` →
+`Debian binary package`; если `Zip archive data` — файл ещё не распакован.
 Пакет содержит бинарь для x86_64, зависимости: только libc + X11/Wayland/OpenGL
 рантайм-библиотеки (есть на любом десктопе); WebKit/GTK не нужны.
 
@@ -139,7 +149,9 @@ curl -u admin:s3cret -b "session=abc" https://api.example.com/dashboard
 | Windows: `egui_glow requires opengl 2.0+` | Устранено: приложение использует wgpu (DX12). Обновите exe из свежего пайплайна. |
 | `413 Request Entity Too Large` при загрузке артефактов в CI | Увеличьте `client_max_body_size` в nginx-прокси перед GitLab и в `gitlab.rb` (см. docs/runners-setup.md, раздел 8). |
 | Джобы CI в статусе stuck | Тег джобы не совпадает с тегом раннера (сейчас `senderest`). См. docs/runners-setup.md. |
-| Не устанавливается .deb | Ставьте через `sudo apt install ./file.deb`, не исполняйте файл напрямую. |
+| Не устанавливается .deb: `синтаксическая ошибка рядом с неожиданным маркером "newline" \`!<arch>'\`` | Файл — валидный .deb, но его пытаются **исполнить** (двойной клик «Запустить», `./file.deb`, `bash file.deb`). `!<arch>` — сигнатура ar-архива, с которой начинается любой .deb. Ставьте через `sudo apt install ./file.deb` (или `sudo dpkg -i file.deb` + `sudo apt -f install`). |
+| Скачанный из GitLab артефакт не открывается как .deb | Кнопка «Download artifacts» отдаёт **zip** (`sendrest-deb-<sha>.zip`). Распакуйте его (`unzip ...`) — внутри `artifacts/deb/sendrest-linux-amd64.deb`. |
+| Не устанавливается .deb (общая проверка) | `file file.deb` должен показать `Debian binary package`; если `Zip archive data` — файл не распакован. Не исполняйте .deb напрямую. |
 
 ## Дорожная карта
 
