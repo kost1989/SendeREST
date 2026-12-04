@@ -48,19 +48,20 @@ cargo build --release   # оптимизированная сборка
 
 ### Готовые сборки (CI)
 
-Проект собирается через GitLab CI (`.gitlab-ci.yml`):
+Проект собирается двумя CI-системами: **GitHub Actions** (`.github/workflows/build.yml`)
+и GitLab CI (`.gitlab-ci.yml`, self-hosted — см. [docs/runners-setup.md](docs/runners-setup.md)).
+
+GitHub Actions запускается при push в `master`/`main`, при pull request и вручную
+(вкладка **Actions → Build → Run workflow**):
 
 | Платформа | Артефакт | Способ |
 |---|---|---|
-| Linux (Debian/Ubuntu) | `sendrest-linux-amd64.deb` + бинарник | нативная сборка |
-| Windows 10/11 | `SendeREST-windows-x86_64.exe` | кросс-сборка mingw на Linux-раннере |
-| macOS | `SendeREST-macos.dmg` | собирается вручную (см. docs/runners-setup.md, раздел 5.3) |
+| Linux | `SendeREST-linux-x86_64` (бинарник), `sendrest-linux-amd64.deb`, `SendeREST-x86_64.AppImage` | нативная сборка на `ubuntu-latest` |
+| Windows 10/11 | `SendeREST-windows-x86_64.exe` | нативная сборка на `windows-latest` |
+| macOS | `SendeREST-macos.dmg` + `.app` | нативная сборка на `macos-latest` |
 
-Настройка раннеров — [docs/runners-setup.md](docs/runners-setup.md).
-macOS-джобы в CI нет (нет Mac-железа); при появлении Mac её код там же, в разделе 5.2.
-
-Артефакты скачиваются в **Build → Pipelines** → пайплайн → кнопка загрузки
-у джобы (или Browse artifacts для пофайлового просмотра), хранятся 1 неделю.
+Артефакты GitHub скачиваются со страницы запуска: **Actions** → нужный run →
+блок **Artifacts** внизу (хранятся 7 дней).
 
 **Установка .deb на Debian/Ubuntu:**
 

@@ -250,8 +250,8 @@ build:macos:
       <dict>
         <key>CFBundleName</key><string>SendeREST</string>
         <key>CFBundleIdentifier</key><string>com.sendrest.app</string>
-        <key>CFBundleVersion</key><string>${PACKAGE_VERSION:-0.1.0}</string>
-        <key>CFBundleShortVersionString</key><string>${PACKAGE_VERSION:-0.1.0}</string>
+        <key>CFBundleVersion</key><string>${PACKAGE_VERSION:-0.9.0}</string>
+        <key>CFBundleShortVersionString</key><string>${PACKAGE_VERSION:-0.9.0}</string>
         <key>CFBundleExecutable</key><string>SendeREST</string>
         <key>CFBundlePackageType</key><string>APPL</string>
         <key>LSMinimumSystemVersion</key><string>10.13</string>
@@ -293,7 +293,7 @@ cat > SendeREST.app/Contents/Info.plist <<'EOF'
 <dict>
   <key>CFBundleName</key><string>SendeREST</string>
   <key>CFBundleIdentifier</key><string>com.sendrest.app</string>
-  <key>CFBundleVersion</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>0.9.0</string>
   <key>CFBundleExecutable</key><string>SendeREST</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>10.13</string>

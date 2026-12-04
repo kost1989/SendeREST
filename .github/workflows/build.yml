@@ -1,0 +1,258 @@
+# SendeREST — GitHub Actions
+#
+# Аналог .gitlab-ci.yml, но для GitHub. Джобы:
+#   test            — cargo test (Linux)
+#   build-linux     — release-бинарник Linux
+#   package-deb     — .deb (Debian/Ubuntu)
+#   package-appimage— AppImage (универсальный, без установки)
+#   build-windows   — .exe (нативный windows-latest)
+#   build-macos     — .app + .dmg (нативный macos-latest)
+#
+# Артефакты скачиваются со страницы запуска (Actions → нужный run →
+# блок «Artifacts» внизу). Требуется Rust >= 1.88 (MSRV зависимостей).
+
+name: Build
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Тесты (Linux)
+  # -------------------------------------------------------------------------
+  test:
+    name: Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release
+
+  # -------------------------------------------------------------------------
+  # Linux: релизный бинарник
+  # -------------------------------------------------------------------------
+  build-linux:
+    name: Build (Linux)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: |
+          mkdir -p artifacts/linux
+          cp target/release/SendeREST artifacts/linux/SendeREST-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sendrest-linux-x86_64
+          path: artifacts/linux/
+          retention-days: 7
+
+  # -------------------------------------------------------------------------
+  # Linux: .deb (Debian/Ubuntu)
+  # -------------------------------------------------------------------------
+  package-deb:
+    name: Package (.deb)
+    needs: build-linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sendrest-linux-x86_64
+          path: artifacts/linux
+      - run: |
+          mkdir -p pkg/DEBIAN pkg/usr/bin pkg/usr/share/applications pkg/usr/share/icons/hicolor
+          cp artifacts/linux/SendeREST-linux-x86_64 pkg/usr/bin/sendrest
+          chmod 755 pkg/usr/bin/sendrest
+          # Полный набор иконок hicolor (стандарт freedesktop)
+          for size in 16 24 32 48 64 128 256; do
+            mkdir -p pkg/usr/share/icons/hicolor/${size}x${size}/apps
+            cp assets/SendeREST_${size}x${size}.png pkg/usr/share/icons/hicolor/${size}x${size}/apps/sendrest.png
+          done
+      - run: |
+          cat > pkg/DEBIAN/control <<EOF
+          Package: sendrest
+          Version: ${PACKAGE_VERSION:-0.9.0}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6 (>= 2.28), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libxcb1, libx11-6, libxcursor1, libxrandr2, libxi6, libegl1, libgl1, libxrender1, libx11-xcb1
+          Suggests: wl-clipboard | xclip | xsel, mesa-vulkan-drivers
+          Maintainer: SendeREST <sendrest@example.com>
+          Description: Cross-platform API client (Postman alternative)
+           API client with curl import, GUI built with egui.
+           Renders natively via Vulkan/OpenGL (no WebKit/GTK required).
+          EOF
+      - run: |
+          cat > pkg/usr/share/applications/sendrest.desktop <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=SendeREST
+          Comment=API Client
+          Exec=sendrest
+          Icon=sendrest
+          Terminal=false
+          Categories=Development;Network;
+          StartupWMClass=sendrest
+          EOF
+      # Защита от регрессии: иконки/desktop-файл обязаны быть в пакете
+      - run: |
+          test -f pkg/usr/share/icons/hicolor/256x256/apps/sendrest.png
+          test -f pkg/usr/share/applications/sendrest.desktop
+          grep -q '^Icon=sendrest$' pkg/usr/share/applications/sendrest.desktop
+          grep -q '^StartupWMClass=sendrest$' pkg/usr/share/applications/sendrest.desktop
+          dpkg-deb --build --root-owner-group pkg sendrest-linux-amd64.deb
+          mkdir -p artifacts/deb && mv sendrest-linux-amd64.deb artifacts/deb/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sendrest-deb
+          path: artifacts/deb/
+          retention-days: 7
+
+  # -------------------------------------------------------------------------
+  # AppImage (Linux, не требует установки)
+  # appimagetool запускается из распакованного вида: на раннере нет FUSE
+  # -------------------------------------------------------------------------
+  package-appimage:
+    name: Package (AppImage)
+    needs: build-linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sendrest-linux-x86_64
+          path: artifacts/linux
+      # appimagetool лежит в репозитории (tools/) — скачивание из сети исключено
+      - run: |
+          test -s tools/appimagetool-x86_64.AppImage
+          chmod +x tools/appimagetool-x86_64.AppImage
+          ./tools/appimagetool-x86_64.AppImage --appimage-extract >/dev/null
+          mv squashfs-root /tmp/appimagetool
+      - run: |
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor
+          cp artifacts/linux/SendeREST-linux-x86_64 AppDir/usr/bin/sendrest
+          chmod 755 AppDir/usr/bin/sendrest
+          for size in 16 24 32 48 64 128 256; do
+            mkdir -p AppDir/usr/share/icons/hicolor/${size}x${size}/apps
+            cp assets/SendeREST_${size}x${size}.png AppDir/usr/share/icons/hicolor/${size}x${size}/apps/sendrest.png
+          done
+          cp assets/SendeREST_256x256.png AppDir/sendrest.png
+          cp assets/SendeREST_256x256.png AppDir/.DirIcon
+      - run: |
+          cat > AppDir/usr/share/applications/sendrest.desktop <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=SendeREST
+          Comment=API Client
+          Exec=sendrest
+          Icon=sendrest
+          Terminal=false
+          Categories=Development;Network;
+          StartupWMClass=sendrest
+          EOF
+          cp AppDir/usr/share/applications/sendrest.desktop AppDir/sendrest.desktop
+          printf '#!/bin/bash\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/sendrest" "$@"\n' > AppDir/AppRun
+          chmod +x AppDir/AppRun
+      - run: |
+          ARCH=x86_64 /tmp/appimagetool/AppRun AppDir SendeREST-x86_64.AppImage
+          mkdir -p artifacts/appimage && mv SendeREST-x86_64.AppImage artifacts/appimage/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sendrest-appimage
+          path: artifacts/appimage/
+          retention-days: 7
+
+  # -------------------------------------------------------------------------
+  # Windows 10/11: нативная сборка x86_64-pc-windows-msvc
+  # (build.rs встраивает иконку/версию через winresource; rc.exe есть в MSVC)
+  # -------------------------------------------------------------------------
+  build-windows:
+    name: Build (Windows)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: |
+          mkdir -p artifacts/windows
+          cp target/release/SendeREST.exe artifacts/windows/SendeREST-windows-x86_64.exe
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sendrest-windows-x86_64
+          path: artifacts/windows/
+          retention-days: 7
+
+  # -------------------------------------------------------------------------
+  # macOS: .app (бандл) + .dmg (образ). Раннеры GitHub бесплатны.
+  # -------------------------------------------------------------------------
+  build-macos:
+    name: Build (macOS)
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      # Собираем .icns из PNG (у нас есть до 256x256; недостающие размеры масштабируем)
+      - run: |
+          mkdir -p AppIcon.iconset
+          sips -z 16 16     assets/SendeREST_256x256.png --out AppIcon.iconset/icon_16x16.png
+          sips -z 32 32     assets/SendeREST_256x256.png --out AppIcon.iconset/icon_16x16@2x.png
+          sips -z 32 32     assets/SendeREST_256x256.png --out AppIcon.iconset/icon_32x32.png
+          sips -z 64 64     assets/SendeREST_256x256.png --out AppIcon.iconset/icon_32x32@2x.png
+          sips -z 128 128   assets/SendeREST_256x256.png --out AppIcon.iconset/icon_128x128.png
+          sips -z 256 256   assets/SendeREST_256x256.png --out AppIcon.iconset/icon_128x128@2x.png
+          sips -z 256 256   assets/SendeREST_256x256.png --out AppIcon.iconset/icon_256x256.png
+          sips -z 512 512   assets/SendeREST_256x256.png --out AppIcon.iconset/icon_256x256@2x.png
+          sips -z 512 512   assets/SendeREST_256x256.png --out AppIcon.iconset/icon_512x512.png
+          sips -z 1024 1024 assets/SendeREST_256x256.png --out AppIcon.iconset/icon_512x512@2x.png
+          iconutil -c icns AppIcon.iconset -o SendeREST.icns
+      # Структура .app-бандла
+      - run: |
+          APP=SendeREST.app
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/release/SendeREST "$APP/Contents/MacOS/SendeREST"
+          cp SendeREST.icns "$APP/Contents/Resources/SendeREST.icns"
+          cat > "$APP/Contents/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>SendeREST</string>
+            <key>CFBundleDisplayName</key><string>SendeREST</string>
+            <key>CFBundleIdentifier</key><string>ru.server-kost.sendrest</string>
+            <key>CFBundleVersion</key><string>0.9.0</string>
+            <key>CFBundleShortVersionString</key><string>0.9.0</string>
+            <key>CFBundleExecutable</key><string>SendeREST</string>
+            <key>CFBundleIconFile</key><string>SendeREST</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+      # .dmg-образ
+      - run: |
+          mkdir -p artifacts/macos
+          hdiutil create -volname "SendeREST" -srcfolder SendeREST.app \
+            -ov -format UDZO artifacts/macos/SendeREST-macos.dmg
+          cp SendeREST.app/Contents/MacOS/SendeREST artifacts/macos/SendeREST-macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sendrest-macos
+          path: artifacts/macos/
+          retention-days: 7
